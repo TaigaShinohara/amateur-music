@@ -1,0 +1,66 @@
+package com.taigashinohara.amateurmusic.data
+
+/** One song = a bundle of versions (CONCEPT_v2 用語). */
+data class Song(
+    val id: String,
+    val title: String,
+    /** Normalized name key used by the bundler; derived from the first file. */
+    val baseKey: String,
+    val createdAtMs: Long,
+    val starred: Boolean = false,
+    val heard: Boolean = false,
+    val lyrics: String = "",
+    val prompt: String = "",
+    val service: String = "",
+    val model: String = "",
+)
+
+data class SongVersion(
+    val id: String,
+    val songId: String,
+    val label: String,
+    val uri: String,
+    val fileName: String,
+    val durationMs: Long,
+    val format: String = "",
+)
+
+/** A file the importer could not place automatically. Lives in 入れる only. */
+data class PendingItem(
+    val id: String,
+    val uri: String,
+    val fileName: String,
+    val durationMs: Long,
+    val dateMs: Long,
+    val suggestedSongId: String? = null,
+    val lyrics: String = "",
+    val prompt: String = "",
+)
+
+/** Where playback last stopped; the 棚 "続き" card is built from this alone. */
+data class ResumePoint(
+    val songId: String,
+    val versionId: String,
+    val positionMs: Long,
+)
+
+data class SongWithVersions(val song: Song, val versions: List<SongVersion>)
+
+data class LibrarySnapshot(
+    val songs: List<SongWithVersions>,
+    val pending: List<PendingItem>,
+    val resume: ResumePoint?,
+) {
+    fun song(id: String): SongWithVersions? = songs.firstOrNull { it.song.id == id }
+    fun version(id: String): SongVersion? =
+        songs.asSequence().flatMap { it.versions.asSequence() }.firstOrNull { it.id == id }
+}
+
+/** A file found by the MediaStore / Downloads scan. */
+data class ScannedFile(
+    val uri: String,
+    val fileName: String,
+    val titleMeta: String?,
+    val durationMs: Long,
+    val dateMs: Long,
+)

@@ -1,0 +1,173 @@
+package com.taigashinohara.amateurmusic.data
+
+import java.util.UUID
+
+data class ImportResult(val addedSongs: Int, val addedVersions: Int, val addedPending: Int)
+
+/**
+ * The library state machine: import -> bundle -> shelf / inbox, resolve,
+ * star, resume. Pure storage goes through [LibraryDao]; every transition the
+ * spec cares about lives here so it can be tested end to end on the JVM.
+ */
+class Library(private val dao: LibraryDao) {
+
+    fun snapshot(): LibrarySnapshot {
+        val versions = dao.versions().map { it.toModel() }.groupBy { it.songId }
+        val songs = dao.songs().map { s ->
+            SongWithVersions(s.toModel(), (versions[s.id] ?: emptyList()).sortedBy { labelNumber(it.label) })
+        }
+        val resume = dao.resume()?.let { ResumePoint(it.songId, it.versionId, it.positionMs) }
+        return LibrarySnapshot(songs, dao.pending().map { it.toModel() }, resume)
+    }
+
+    fun isEmpty(): Boolean = dao.songCount() == 0 && dao.pending().isEmpty()
+
+    /** Import scanned files: known URIs are skipped, the rest are bundled,
+     *  sent to a new song, or parked in 入れる when undecidable. */
+    fun importScanned(files: List<ScannedFile>): ImportResult {
+        val snap = snapshot()
+        val knownUris = snap.songs.flatMap { it.versions.map { v -> v.uri } }.toSet() +
+            snap.pending.map { it.uri }.toSet()
+        var newSongs = 0
+        var newVersions = 0
+        var newPending = 0
+        var library = snap.songs
+        for (file in files) {
+            if (file.uri in knownUris) continue
+            when (val d = Bundler.decide(file, library)) {
+                is Bundler.Decision.ToSong -> {
+                    val v = SongVersion(
+                        id = "ver-" + UUID.randomUUID().toString(),
+                        songId = d.songId,
+                        label = d.label,
+                        uri = file.uri,
+                        fileName = file.fileName,
+                        durationMs = file.durationMs,
+                        format = file.fileName.substringAfterLast('.', ""),
+                    )
+                    dao.upsertVersion(v.toEntity())
+                    newVersions++
+                    library = library.map {
+                        if (it.song.id == d.songId) it.copy(versions = it.versions + v) else it
+                    }
+                }
+                is Bundler.Decision.NewSong -> {
+                    val song = Song(
+                        id = "song-" + UUID.randomUUID().toString(),
+                        title = d.title,
+                        baseKey = d.baseKey,
+                        createdAtMs = file.dateMs,
+                    )
+                    val v = SongVersion(
+                        id = "ver-" + UUID.randomUUID().toString(),
+                        songId = song.id,
+                        label = d.label,
+                        uri = file.uri,
+                        fileName = file.fileName,
+                        durationMs = file.durationMs,
+                        format = file.fileName.substringAfterLast('.', ""),
+                    )
+                    dao.upsertSong(song.toEntity())
+                    dao.upsertVersion(v.toEntity())
+                    newSongs++
+                    library = listOf(SongWithVersions(song, listOf(v))) + library
+                }
+                Bundler.Decision.Uncertain -> {
+                    dao.upsertPending(
+                        PendingItem(
+                            id = "pen-" + UUID.randomUUID().toString(),
+                            uri = file.uri,
+                            fileName = file.fileName,
+                            durationMs = file.durationMs,
+                            dateMs = file.dateMs,
+                        ).toEntity()
+                    )
+                    newPending++
+                }
+            }
+        }
+        return ImportResult(newSongs, newVersions, newPending)
+    }
+
+    /** Resolve one inbox item: bundle it onto [targetSongId], or create a new
+     *  song when [targetSongId] is null. Lyrics/prompt pasted in 入れる are
+     *  carried onto the song. */
+    fun resolvePending(pendingId: String, targetSongId: String?, title: String? = null) {
+        val item = dao.pending().firstOrNull { it.id == pendingId }?.toModel() ?: return
+        val snap = snapshot()
+        val songId: String
+        val label: String
+        if (targetSongId != null) {
+            val target = snap.song(targetSongId) ?: return
+            songId = targetSongId
+            label = "v${(target.versions.mapNotNull { labelNumber(it.label) }.maxOrNull() ?: 0) + 1}"
+            if (item.lyrics.isNotEmpty() || item.prompt.isNotEmpty()) {
+                dao.updateSong(
+                    target.song.copy(
+                        lyrics = item.lyrics.ifEmpty { target.song.lyrics },
+                        prompt = item.prompt.ifEmpty { target.song.prompt },
+                    ).toEntity()
+                )
+            }
+        } else {
+            val song = Song(
+                id = "song-" + UUID.randomUUID().toString(),
+                title = title ?: Bundler.displayTitle(item.fileName),
+                baseKey = Bundler.baseKey(item.fileName),
+                createdAtMs = item.dateMs,
+                lyrics = item.lyrics,
+                prompt = item.prompt,
+            )
+            dao.upsertSong(song.toEntity())
+            songId = song.id
+            label = Bundler.explicitVersion(item.fileName)?.let { "v$it" } ?: "v1"
+        }
+        dao.upsertVersion(
+            SongVersion(
+                id = "ver-" + UUID.randomUUID().toString(),
+                songId = songId,
+                label = label,
+                uri = item.uri,
+                fileName = item.fileName,
+                durationMs = item.durationMs,
+                format = item.fileName.substringAfterLast('.', ""),
+            ).toEntity()
+        )
+        dao.deletePending(pendingId)
+    }
+
+    fun setPendingText(pendingId: String, lyrics: String, prompt: String) {
+        val item = dao.pending().firstOrNull { it.id == pendingId } ?: return
+        dao.updatePending(item.copy(lyrics = lyrics, prompt = prompt))
+    }
+
+    fun setStarred(songId: String, starred: Boolean) {
+        val e = dao.songs().firstOrNull { it.id == songId } ?: return
+        dao.updateSong(e.copy(starred = starred))
+    }
+
+    fun setHeard(songId: String) {
+        val e = dao.songs().firstOrNull { it.id == songId } ?: return
+        if (!e.heard) dao.updateSong(e.copy(heard = true))
+    }
+
+    fun setSongText(songId: String, lyrics: String, prompt: String, service: String, model: String) {
+        val e = dao.songs().firstOrNull { it.id == songId } ?: return
+        dao.updateSong(e.copy(lyrics = lyrics, prompt = prompt, service = service, model = model))
+    }
+
+    fun saveResume(songId: String, versionId: String, positionMs: Long) {
+        dao.upsertResume(ResumeEntity(songId = songId, versionId = versionId, positionMs = positionMs))
+    }
+
+    fun addSongWithVersion(song: Song, version: SongVersion) {
+        dao.upsertSong(song.toEntity())
+        dao.upsertVersion(version.toEntity())
+    }
+
+    fun addPending(item: PendingItem) = dao.upsertPending(item.toEntity())
+
+    companion object {
+        fun labelNumber(label: String): Int? = Regex("""\d+""").find(label)?.value?.toIntOrNull()
+    }
+}
