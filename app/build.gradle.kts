@@ -80,6 +80,13 @@ dependencies {
 tasks.withType<Test>().configureEach {
     jvmArgs("-Djava.net.preferIPv4Stack=true")
     maxHeapSize = "1536m"
+    // Robolectric extracts its native runtime (hundreds of MB) into
+    // java.io.tmpdir; /tmp is a 512MB tmpfs in this VM and fills up mid-run
+    // ("No space left on device" -> UnsatisfiedLinkError). Use the project's
+    // disk-backed tmp instead (see ~/workspace/tools/ANDROID_BUILD_NOTES.md).
+    val diskTmp = rootProject.file(".local/tmp")
+    doFirst { diskTmp.mkdirs() }
+    systemProperty("java.io.tmpdir", diskTmp.absolutePath)
     // Robolectric resolves its android-all runtime at test time; the test JVM
     // has no usable network here, so use the pre-downloaded jars (offline).
     systemProperty("robolectric.offline", "true")
