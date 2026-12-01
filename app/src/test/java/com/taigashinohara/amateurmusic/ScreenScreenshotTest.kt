@@ -50,7 +50,7 @@ class ScreenScreenshotTest {
     }
 
     private fun launch(permissionAsked: Boolean): MainActivity {
-        RuntimeEnvironment.getApplication<Context>()
+        RuntimeEnvironment.getApplication()
             .getSharedPreferences("amateur", Context.MODE_PRIVATE)
             .edit().putBoolean("permissionAsked", permissionAsked).apply()
         val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
