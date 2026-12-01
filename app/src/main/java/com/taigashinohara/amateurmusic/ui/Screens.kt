@@ -200,7 +200,7 @@ object Screens {
             setPadding(Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 96))
         }
         // Large title, Apple Music "Library" style.
-        col.addView(Ui.text(c, "アマチュアミュージック", 32f, Ui.TEXT, bold = true))
+        col.addView(Ui.text(c, "アマチュアミュージック", 30f, Ui.TEXT, bold = true))
         col.addView(Ui.text(c, "自分の生成曲の棚", 15f, Ui.MUTED))
 
         if (!permissionAsked) {
@@ -480,7 +480,7 @@ object Screens {
             setBackgroundColor(Ui.BG)
             setPadding(Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 96))
         }
-        col.addView(Ui.text(c, "入れる", 32f, Ui.TEXT, bold = true))
+        col.addView(Ui.text(c, "入れる", 30f, Ui.TEXT, bold = true))
         if (snap.pending.isEmpty()) {
             col.addView(Ui.text(c, "全部棚に入ってます", 17f, Ui.TEXT, bold = true).apply {
                 setPadding(0, Ui.dp(c, 14), 0, 0)
