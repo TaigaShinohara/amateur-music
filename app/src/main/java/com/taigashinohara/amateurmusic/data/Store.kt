@@ -1,0 +1,245 @@
+package com.taigashinohara.amateurmusic.data
+
+import android.content.Context
+import java.io.File
+import org.json.JSONArray
+import org.json.JSONObject
+
+/*
+ * Storage note: SPEC_v1 names Room for the on-device store. Room 2.6.1's
+ * annotation processor cannot read Kotlin 2.4 metadata in this build
+ * environment (kotlinx-metadata max 2.0.0), so the same LibraryDao contract
+ * is implemented here directly: all data stays on the device, in one JSON
+ * file under filesDir, written through on every mutation. No network, no
+ * external storage.
+ */
+
+data class SongEntity(
+    val id: String,
+    val title: String,
+    val baseKey: String,
+    val createdAtMs: Long,
+    val starred: Boolean,
+    val heard: Boolean,
+    val lyrics: String,
+    val prompt: String,
+    val service: String,
+    val model: String,
+)
+
+data class VersionEntity(
+    val id: String,
+    val songId: String,
+    val label: String,
+    val uri: String,
+    val fileName: String,
+    val durationMs: Long,
+    val format: String,
+)
+
+data class PendingEntity(
+    val id: String,
+    val uri: String,
+    val fileName: String,
+    val durationMs: Long,
+    val dateMs: Long,
+    val suggestedSongId: String?,
+    val lyrics: String,
+    val prompt: String,
+)
+
+data class ResumeEntity(
+    val id: Int = 1,
+    val songId: String,
+    val versionId: String,
+    val positionMs: Long,
+)
+
+interface LibraryDao {
+    fun songs(): List<SongEntity>
+    fun versions(): List<VersionEntity>
+    fun pending(): List<PendingEntity>
+    fun resume(): ResumeEntity?
+    fun upsertSong(song: SongEntity)
+    fun upsertVersion(version: VersionEntity)
+    fun upsertPending(item: PendingEntity)
+    fun upsertResume(resume: ResumeEntity)
+    fun updateSong(song: SongEntity)
+    fun updatePending(item: PendingEntity)
+    fun deletePending(id: String)
+    fun songCount(): Int
+}
+
+/** Write-through JSON store. [file] == null keeps everything in memory. */
+class JsonLibraryDao(private val file: File?) : LibraryDao {
+
+    private val songs = mutableListOf<SongEntity>()
+    private val versions = mutableListOf<VersionEntity>()
+    private val pending = mutableListOf<PendingEntity>()
+    private var resume: ResumeEntity? = null
+
+    init {
+        if (file != null && file.exists()) {
+            try {
+                load(JSONObject(file.readText()))
+            } catch (_: Exception) {
+                // A corrupt store must never crash the app; start clean.
+            }
+        }
+    }
+
+    @Synchronized
+    override fun songs(): List<SongEntity> = songs.sortedByDescending { it.createdAtMs }
+
+    @Synchronized
+    override fun versions(): List<VersionEntity> = versions.toList()
+
+    @Synchronized
+    override fun pending(): List<PendingEntity> = pending.sortedByDescending { it.dateMs }
+
+    @Synchronized
+    override fun resume(): ResumeEntity? = resume
+
+    @Synchronized
+    override fun upsertSong(song: SongEntity) {
+        songs.removeAll { it.id == song.id }
+        songs += song
+        persist()
+    }
+
+    @Synchronized
+    override fun upsertVersion(version: VersionEntity) {
+        versions.removeAll { it.id == version.id }
+        versions += version
+        persist()
+    }
+
+    @Synchronized
+    override fun upsertPending(item: PendingEntity) {
+        pending.removeAll { it.id == item.id }
+        pending += item
+        persist()
+    }
+
+    @Synchronized
+    override fun upsertResume(resume: ResumeEntity) {
+        this.resume = resume
+        persist()
+    }
+
+    @Synchronized
+    override fun updateSong(song: SongEntity) = upsertSong(song)
+
+    @Synchronized
+    override fun updatePending(item: PendingEntity) = upsertPending(item)
+
+    @Synchronized
+    override fun deletePending(id: String) {
+        pending.removeAll { it.id == id }
+        persist()
+    }
+
+    @Synchronized
+    override fun songCount(): Int = songs.size
+
+    private fun persist() {
+        val f = file ?: return
+        try {
+            f.parentFile?.mkdirs()
+            val tmp = File(f.parentFile, f.name + ".tmp")
+            tmp.writeText(toJson().toString())
+            tmp.renameTo(f)
+        } catch (_: Exception) {
+            // Keep the in-memory state; the next mutation retries the write.
+        }
+    }
+
+    private fun toJson(): JSONObject {
+        val root = JSONObject()
+        root.put("songs", JSONArray().apply {
+            songs.forEach {
+                put(JSONObject()
+                    .put("id", it.id).put("title", it.title).put("baseKey", it.baseKey)
+                    .put("createdAtMs", it.createdAtMs).put("starred", it.starred)
+                    .put("heard", it.heard).put("lyrics", it.lyrics).put("prompt", it.prompt)
+                    .put("service", it.service).put("model", it.model))
+            }
+        })
+        root.put("versions", JSONArray().apply {
+            versions.forEach {
+                put(JSONObject()
+                    .put("id", it.id).put("songId", it.songId).put("label", it.label)
+                    .put("uri", it.uri).put("fileName", it.fileName)
+                    .put("durationMs", it.durationMs).put("format", it.format))
+            }
+        })
+        root.put("pending", JSONArray().apply {
+            pending.forEach {
+                put(JSONObject()
+                    .put("id", it.id).put("uri", it.uri).put("fileName", it.fileName)
+                    .put("durationMs", it.durationMs).put("dateMs", it.dateMs)
+                    .put("suggestedSongId", it.suggestedSongId ?: JSONObject.NULL)
+                    .put("lyrics", it.lyrics).put("prompt", it.prompt))
+            }
+        })
+        resume?.let {
+            root.put("resume", JSONObject()
+                .put("songId", it.songId).put("versionId", it.versionId)
+                .put("positionMs", it.positionMs))
+        }
+        return root
+    }
+
+    private fun load(root: JSONObject) {
+        val sa = root.optJSONArray("songs") ?: JSONArray()
+        for (i in 0 until sa.length()) {
+            val o = sa.getJSONObject(i)
+            songs += SongEntity(
+                o.getString("id"), o.getString("title"), o.getString("baseKey"),
+                o.getLong("createdAtMs"), o.getBoolean("starred"), o.getBoolean("heard"),
+                o.optString("lyrics"), o.optString("prompt"),
+                o.optString("service"), o.optString("model"),
+            )
+        }
+        val va = root.optJSONArray("versions") ?: JSONArray()
+        for (i in 0 until va.length()) {
+            val o = va.getJSONObject(i)
+            versions += VersionEntity(
+                o.getString("id"), o.getString("songId"), o.getString("label"),
+                o.getString("uri"), o.getString("fileName"),
+                o.getLong("durationMs"), o.optString("format"),
+            )
+        }
+        val pa = root.optJSONArray("pending") ?: JSONArray()
+        for (i in 0 until pa.length()) {
+            val o = pa.getJSONObject(i)
+            pending += PendingEntity(
+                o.getString("id"), o.getString("uri"), o.getString("fileName"),
+                o.getLong("durationMs"), o.getLong("dateMs"),
+                if (o.isNull("suggestedSongId")) null else o.optString("suggestedSongId"),
+                o.optString("lyrics"), o.optString("prompt"),
+            )
+        }
+        root.optJSONObject("resume")?.let {
+            resume = ResumeEntity(
+                songId = it.getString("songId"),
+                versionId = it.getString("versionId"),
+                positionMs = it.getLong("positionMs"),
+            )
+        }
+    }
+}
+
+object LibraryStore {
+    fun create(context: Context): LibraryDao =
+        JsonLibraryDao(File(context.applicationContext.filesDir, "amateur-library.json"))
+
+    fun inMemory(): LibraryDao = JsonLibraryDao(null)
+}
+
+fun SongEntity.toModel() = Song(id, title, baseKey, createdAtMs, starred, heard, lyrics, prompt, service, model)
+fun Song.toEntity() = SongEntity(id, title, baseKey, createdAtMs, starred, heard, lyrics, prompt, service, model)
+fun VersionEntity.toModel() = SongVersion(id, songId, label, uri, fileName, durationMs, format)
+fun SongVersion.toEntity() = VersionEntity(id, songId, label, uri, fileName, durationMs, format)
+fun PendingEntity.toModel() = PendingItem(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt)
+fun PendingItem.toEntity() = PendingEntity(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt)

@@ -31,7 +31,7 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import com.taigashinohara.amateurmusic.data.Library
-import com.taigashinohara.amateurmusic.data.LibraryDb
+import com.taigashinohara.amateurmusic.data.LibraryStore
 import com.taigashinohara.amateurmusic.data.LibrarySnapshot
 import com.taigashinohara.amateurmusic.data.MediaStoreScanner
 import com.taigashinohara.amateurmusic.data.PendingItem
@@ -81,7 +81,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        library = Library(LibraryDb.create(this).dao())
+        library = Library(LibraryStore.create(this))
 
         val root = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
         contentFrame = FrameLayout(this).apply {

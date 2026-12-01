@@ -1,10 +1,8 @@
 package com.taigashinohara.amateurmusic
 
-import android.content.Context
-import org.robolectric.RuntimeEnvironment
 import com.taigashinohara.amateurmusic.data.Bundler
 import com.taigashinohara.amateurmusic.data.Library
-import com.taigashinohara.amateurmusic.data.LibraryDb
+import com.taigashinohara.amateurmusic.data.LibraryStore
 import com.taigashinohara.amateurmusic.data.ScannedFile
 import com.taigashinohara.amateurmusic.playback.SleepTimer
 import org.junit.Assert.assertEquals
@@ -63,8 +61,7 @@ class LibraryFlowTest {
 
     @Before
     fun setUp() {
-        val context = RuntimeEnvironment.getApplication<Context>()
-        library = Library(LibraryDb.inMemory(context).dao())
+        library = Library(LibraryStore.inMemory())
     }
 
     @Test
