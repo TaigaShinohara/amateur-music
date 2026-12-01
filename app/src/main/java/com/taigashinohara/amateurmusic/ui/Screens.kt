@@ -1,6 +1,8 @@
 package com.taigashinohara.amateurmusic.ui
 
 import android.content.Context
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -39,14 +41,57 @@ interface ScreenCallbacks {
 
 enum class ShelfFilter { RECENT, STARRED, UNHEARD }
 
+/**
+ * Apple Music–style design language (v0.2.0 redesign):
+ * - Accent is Apple Music red (#FA243C); no Apple logos/assets are used.
+ * - Light = clean white surfaces, dark = true-black surfaces.
+ * - Large bold titles, rounded-square artwork tiles, thin seek bar,
+ *   big round play button, translucent tab bar with red selection.
+ * Colors are theme vars resolved from the system night mode via [applyTheme].
+ */
 object Ui {
-    const val BG = 0xFFFAF7F2.toInt()
-    const val CARD = 0xFFFFFFFF.toInt()
-    const val TEXT = 0xFF212121.toInt()
-    const val MUTED = 0xFF757575.toInt()
-    const val ACCENT = 0xFFC2185B.toInt()
-    const val ACCENT_BG = 0xFFFCE7F1.toInt()
-    const val CHIP = 0xFFEFEBE9.toInt()
+    // Apple Music red — the single accent for the whole app.
+    const val ACCENT = 0xFFFA243C.toInt()
+
+    var BG = 0xFFFFFFFF.toInt()
+    var CARD = 0xFFFFFFFF.toInt()
+    var SURFACE = 0xFFF2F2F7.toInt() // grouped card / chip track
+    var TEXT = 0xFF000000.toInt()
+    var MUTED = 0xFF8A8A8E.toInt()
+    var ACCENT_BG = 0xFFFDECEF.toInt() // pale red tint
+    var CHIP = 0xFFF2F2F7.toInt()
+    var HAIRLINE = 0xFFE5E5EA.toInt()
+    var TAB_BAR_BG = 0xE6FFFFFF.toInt() // translucent white (blur-like)
+
+    private var dark = false
+
+    fun applyTheme(c: Context) {
+        dark = (c.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        if (dark) {
+            BG = 0xFF000000.toInt()
+            CARD = 0xFF000000.toInt()
+            SURFACE = 0xFF1C1C1E.toInt()
+            TEXT = 0xFFFFFFFF.toInt()
+            MUTED = 0xFF98989F.toInt()
+            ACCENT_BG = 0xFF3D1A1E.toInt()
+            CHIP = 0xFF1C1C1E.toInt()
+            HAIRLINE = 0xFF38383A.toInt()
+            TAB_BAR_BG = 0xE6000000.toInt()
+        } else {
+            BG = 0xFFFFFFFF.toInt()
+            CARD = 0xFFFFFFFF.toInt()
+            SURFACE = 0xFFF2F2F7.toInt()
+            TEXT = 0xFF000000.toInt()
+            MUTED = 0xFF8A8A8E.toInt()
+            ACCENT_BG = 0xFFFDECEF.toInt()
+            CHIP = 0xFFF2F2F7.toInt()
+            HAIRLINE = 0xFFE5E5EA.toInt()
+            TAB_BAR_BG = 0xE6FFFFFF.toInt()
+        }
+    }
+
+    fun isDark(): Boolean = dark
 
     fun dp(c: Context, v: Int): Int = (v * c.resources.displayMetrics.density).toInt()
 
@@ -65,10 +110,50 @@ object Ui {
             setLineSpacing(0f, 1.25f)
         }
 
+    /** Pill chip: selected = filled Apple red, unselected = light gray track. */
     fun chip(c: Context, label: String, selected: Boolean, onClick: () -> Unit): TextView =
-        text(c, label, 14f, if (selected) Color.WHITE else TEXT, bold = selected).apply {
+        text(c, label, 14f, if (selected) Color.WHITE else TEXT, bold = true).apply {
             background = card(c, 999, if (selected) ACCENT else CHIP)
-            setPadding(dp(c, 14), dp(c, 8), dp(c, 14), dp(c, 8))
+            setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 8))
+            setOnClickListener { onClick() }
+        }
+
+    /** Rounded-square artwork tile with a music-note glyph, colored per song. */
+    fun artwork(c: Context, seed: String, sizeDp: Int, radiusDp: Int = 10): TextView {
+        val palette = intArrayOf(
+            0xFFFA243C.toInt(), 0xFFBF5AF2.toInt(), 0xFF0A84FF.toInt(),
+            0xFF30D158.toInt(), 0xFFFF9F0A.toInt(), 0xFF64D2FF.toInt(),
+            0xFFFF375F.toInt(), 0xFF5E5CE6.toInt(),
+        )
+        val color = palette[(seed.hashCode() and Int.MAX_VALUE) % palette.size]
+        return text(c, "♪", (sizeDp * 0.45f), Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = card(c, radiusDp, color)
+            layoutParams = LinearLayout.LayoutParams(dp(c, sizeDp), dp(c, sizeDp))
+        }
+    }
+
+    /** Filled red pill button (primary action). */
+    fun primaryButton(c: Context, label: String, onClick: () -> Unit): Button =
+        Button(c).apply {
+            text = label
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            background = card(c, 999, ACCENT)
+            setPadding(dp(c, 18), dp(c, 6), dp(c, 18), dp(c, 6))
+            setOnClickListener { onClick() }
+        }
+
+    /** Light gray pill button (secondary action). */
+    fun secondaryButton(c: Context, label: String, onClick: () -> Unit): Button =
+        Button(c).apply {
+            text = label
+            textSize = 15f
+            setTextColor(TEXT)
+            setTypeface(typeface, Typeface.BOLD)
+            background = card(c, 999, CHIP)
+            setPadding(dp(c, 18), dp(c, 6), dp(c, 18), dp(c, 6))
             setOnClickListener { onClick() }
         }
 
@@ -109,62 +194,77 @@ object Screens {
         onFilter: (ShelfFilter) -> Unit,
         cb: ScreenCallbacks,
     ): View {
+        Ui.applyTheme(c)
         val col = Ui.column(c).apply {
-            setPadding(Ui.dp(c, 20), Ui.dp(c, 16), Ui.dp(c, 20), Ui.dp(c, 96))
+            setBackgroundColor(Ui.BG)
+            setPadding(Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 96))
         }
-        col.addView(Ui.text(c, "アマチュアミュージック", 22f, Ui.TEXT, bold = true))
-        col.addView(Ui.text(c, "自分の生成曲の棚", 13f, Ui.MUTED))
+        // Large title, Apple Music "Library" style.
+        col.addView(Ui.text(c, "アマチュアミュージック", 32f, Ui.TEXT, bold = true))
+        col.addView(Ui.text(c, "自分の生成曲の棚", 15f, Ui.MUTED))
 
         if (!permissionAsked) {
             val card = Ui.column(c).apply {
-                background = Ui.card(c, 16, Ui.ACCENT_BG)
-                setPadding(Ui.dp(c, 16), Ui.dp(c, 14), Ui.dp(c, 16), Ui.dp(c, 14))
+                background = Ui.card(c, 20, Ui.SURFACE)
+                setPadding(Ui.dp(c, 18), Ui.dp(c, 16), Ui.dp(c, 18), Ui.dp(c, 16))
             }
-            card.addView(Ui.text(c, "ダウンロードした曲を、自動で棚に入れます", 15f, Ui.TEXT, bold = true))
+            card.addView(Ui.text(c, "ダウンロードした曲を、自動で棚に入れます", 16f, Ui.TEXT, bold = true))
             card.addView(Ui.text(c, "置き場へのアクセスを1回だけ許可してください。あとからでもできます。", 13f, Ui.MUTED))
-            val row = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(Button(c).apply {
-                text = "許可する"
-                setOnClickListener { cb.onPermissionAllow() }
-            })
-            row.addView(Button(c).apply {
-                text = "あとで"
-                setOnClickListener { cb.onPermissionLater() }
-            })
+            val row = LinearLayout(c).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, Ui.dp(c, 12), 0, 0)
+            }
+            row.addView(Ui.primaryButton(c, "許可する") { cb.onPermissionAllow() })
+            row.addView(Ui.secondaryButton(c, "あとで") { cb.onPermissionLater() })
             card.addView(row)
             col.addView(card, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = Ui.dp(c, 14) })
+            ).apply { topMargin = Ui.dp(c, 18) })
         }
 
-        // 続き (resume) — the hero of the shelf.
+        // 続き (resume) — big grouped card with artwork + round red play button.
         val resume = snap.resume
         val resumeSong = resume?.let { snap.song(it.songId) }
         if (resume != null && resumeSong != null) {
             val v = resumeSong.versions.firstOrNull { it.id == resume.versionId } ?: resumeSong.versions.firstOrNull()
-            val card = Ui.column(c).apply {
-                background = Ui.card(c, 20, Ui.ACCENT_BG)
-                setPadding(Ui.dp(c, 18), Ui.dp(c, 16), Ui.dp(c, 18), Ui.dp(c, 16))
+            val card = LinearLayout(c).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = Ui.card(c, 20, Ui.SURFACE)
+                setPadding(Ui.dp(c, 16), Ui.dp(c, 16), Ui.dp(c, 16), Ui.dp(c, 16))
                 setOnClickListener { cb.onPlaySong(resumeSong.song.id) }
             }
-            card.addView(Ui.text(c, if (resume.positionMs > 0) "続きから" else "続き", 13f, Ui.ACCENT, bold = true))
-            card.addView(Ui.text(c, resumeSong.song.title, 19f, Ui.TEXT, bold = true))
+            card.addView(Ui.artwork(c, resumeSong.song.id, 64, 12))
+            val texts = Ui.column(c).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setPadding(Ui.dp(c, 14), 0, Ui.dp(c, 10), 0)
+            }
+            texts.addView(Ui.text(c, if (resume.positionMs > 0) "続きから" else "続き", 13f, Ui.ACCENT, bold = true))
+            texts.addView(Ui.text(c, resumeSong.song.title, 18f, Ui.TEXT, bold = true))
             val meta = listOf(
                 Ui.formatDate(resumeSong.song.createdAtMs),
                 v?.let { Ui.formatDuration(it.durationMs) } ?: "",
                 Ui.firstLyricLine(resumeSong.song),
             ).filter { it.isNotEmpty() }.joinToString(" ・ ")
-            card.addView(Ui.text(c, meta, 13f, Ui.MUTED))
-            card.addView(Ui.text(c, "▶ 聞く", 16f, Ui.ACCENT, bold = true))
+            texts.addView(Ui.text(c, meta, 13f, Ui.MUTED))
+            card.addView(texts)
+            card.addView(Ui.text(c, "▶", 20f, Color.WHITE, bold = true).apply {
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Ui.ACCENT)
+                }
+                layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
+            })
             col.addView(card, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = Ui.dp(c, 16) })
+            ).apply { topMargin = Ui.dp(c, 20) })
         }
 
         // Filters: exactly three.
         val chips = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, Ui.dp(c, 16), 0, Ui.dp(c, 8))
+            setPadding(0, Ui.dp(c, 20), 0, Ui.dp(c, 10))
         }
         chips.addView(Ui.chip(c, "最近作った", filter == ShelfFilter.RECENT) { onFilter(ShelfFilter.RECENT) })
         chips.addView(Ui.chip(c, "★だけ", filter == ShelfFilter.STARRED) { onFilter(ShelfFilter.STARRED) })
@@ -182,36 +282,36 @@ object Screens {
         for (swv in filtered) {
             col.addView(songRow(c, swv, cb), LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = Ui.dp(c, 8) })
+            ).apply { topMargin = Ui.dp(c, 4) })
         }
         return Ui.scroll(c, col)
     }
 
+    /** Apple Music track row: rounded artwork + bold title + gray sub line. */
     private fun songRow(c: Context, swv: SongWithVersions, cb: ScreenCallbacks): View {
         val row = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = Ui.card(c, 14, Ui.CARD)
-            setPadding(Ui.dp(c, 14), Ui.dp(c, 12), Ui.dp(c, 14), Ui.dp(c, 12))
+            setPadding(Ui.dp(c, 2), Ui.dp(c, 10), Ui.dp(c, 2), Ui.dp(c, 10))
             setOnClickListener { cb.onPlaySong(swv.song.id) }
         }
-        val swatch = View(c).apply {
-            background = Ui.card(c, 8, Ui.ACCENT_BG)
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 40), Ui.dp(c, 40))
-        }
-        row.addView(swatch)
+        row.addView(Ui.artwork(c, swv.song.id, 52, 8))
         val texts = Ui.column(c).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setPadding(Ui.dp(c, 12), 0, 0, 0)
         }
-        val title = if (swv.song.starred) "★ ${swv.song.title}" else swv.song.title
-        texts.addView(Ui.text(c, title, 16f, Ui.TEXT, bold = true))
+        val titleRow = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
+        if (swv.song.starred) {
+            titleRow.addView(Ui.text(c, "★ ", 16f, Ui.ACCENT, bold = true))
+        }
+        titleRow.addView(Ui.text(c, swv.song.title, 16f, Ui.TEXT, bold = true))
+        texts.addView(titleRow)
         val sub = listOf(
             Ui.formatDate(swv.song.createdAtMs),
             swv.versions.firstOrNull()?.let { Ui.formatDuration(it.durationMs) } ?: "",
             Ui.firstLyricLine(swv.song),
         ).filter { it.isNotEmpty() }.joinToString(" ・ ")
-        texts.addView(Ui.text(c, sub, 12f, Ui.MUTED))
+        texts.addView(Ui.text(c, sub, 13f, Ui.MUTED))
         row.addView(texts)
         val badges = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
         for (v in swv.versions) {
@@ -236,61 +336,70 @@ object Screens {
         onToggleInfoTab: (Boolean) -> Unit,
         cb: ScreenCallbacks,
     ): View {
+        Ui.applyTheme(c)
         val col = Ui.column(c).apply {
-            setPadding(Ui.dp(c, 20), Ui.dp(c, 16), Ui.dp(c, 20), Ui.dp(c, 96))
+            setBackgroundColor(Ui.BG)
+            setPadding(Ui.dp(c, 24), Ui.dp(c, 20), Ui.dp(c, 24), Ui.dp(c, 96))
         }
         val current = currentVersionId?.let { snap.version(it) }
         val song = current?.let { snap.song(it.songId) }?.song ?: snap.resume?.let { snap.song(it.songId) }?.song
         if (song == null || current == null) {
-            col.addView(Ui.text(c, "まだ何も聞いていません", 18f, Ui.TEXT, bold = true))
+            col.addView(Ui.text(c, "まだ何も聞いていません", 22f, Ui.TEXT, bold = true))
             col.addView(Ui.text(c, "棚から曲を選ぶと、ここで聞けます。", 14f, Ui.MUTED))
             return Ui.scroll(c, col)
         }
         val swv = snap.song(song.id)!!
+
+        // Big artwork, Now Playing style.
+        val art = Ui.artwork(c, song.id, 264, 16).apply {
+            elevation = Ui.dp(c, 6).toFloat()
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 264), Ui.dp(c, 264)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = Ui.dp(c, 8)
+                bottomMargin = Ui.dp(c, 24)
+            }
+        }
+        col.addView(art)
+
+        // Title (bold) + star, artist-style gray sub line under it.
         val header = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        header.addView(Ui.text(c, song.title, 21f, Ui.TEXT, bold = true).apply {
+        header.addView(Ui.text(c, song.title, 22f, Ui.TEXT, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         header.addView(Ui.text(c, if (song.starred) "★" else "☆", 28f, Ui.ACCENT).apply {
             setOnClickListener { cb.onToggleStar(song.id) }
         })
         col.addView(header)
-        col.addView(Ui.text(c, Ui.formatDate(song.createdAtMs), 13f, Ui.MUTED))
+        val subLine = listOf(
+            song.service,
+            Ui.formatDate(song.createdAtMs),
+        ).filter { it.isNotEmpty() }.joinToString(" ・ ")
+        col.addView(Ui.text(c, subLine, 17f, Ui.MUTED))
 
         // Version switch chips.
         val vrow = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, Ui.dp(c, 12), 0, 0)
+            setPadding(0, Ui.dp(c, 14), 0, 0)
         }
         for (v in swv.versions) {
             vrow.addView(Ui.chip(c, v.label, v.id == current.id) { cb.onSelectVersion(v.id) })
         }
         col.addView(vrow)
 
-        // The one big play button.
-        val play = Ui.text(c, if (isPlaying) "❚❚" else "▶", 44f, Color.WHITE, bold = true).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Ui.ACCENT)
-            }
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 104), Ui.dp(c, 104)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = Ui.dp(c, 24)
-                bottomMargin = Ui.dp(c, 16)
-            }
-            setOnClickListener { cb.onTogglePlayPause() }
-            tag = "playbtn"
-        }
-        col.addView(play)
-
+        // Thin seek bar, tinted like Apple Music's scrubber.
         val seek = SeekBar(c).apply {
             tag = "seek"
             max = (current.durationMs.coerceAtLeast(1)).toInt()
             progress = positionMs.toInt().coerceIn(0, max)
+            progressTintList = ColorStateList.valueOf(Ui.MUTED)
+            progressBackgroundTintList = ColorStateList.valueOf(Ui.HAIRLINE)
+            thumbTintList = ColorStateList.valueOf(Ui.MUTED)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 28),
+            ).apply { topMargin = Ui.dp(c, 18) }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (fromUser) cb.onSeekTo(p.toLong())
@@ -301,17 +410,48 @@ object Screens {
         }
         col.addView(seek)
         val remain = current.durationMs - positionMs
-        col.addView(Ui.text(c, "残り ${Ui.formatDuration(remain.coerceAtLeast(0))}", 13f, Ui.MUTED).apply {
+        col.addView(Ui.text(c, "残り ${Ui.formatDuration(remain.coerceAtLeast(0))}", 12f, Ui.MUTED).apply {
             tag = "remain"
+            gravity = Gravity.END
         })
 
-        // Info tabs: 歌詞 / プロンプト・生成情報
+        // The one big round play button.
+        val play = Ui.text(c, if (isPlaying) "❚❚" else "▶", 34f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Ui.ACCENT)
+            }
+            elevation = Ui.dp(c, 4).toFloat()
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 76), Ui.dp(c, 76)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = Ui.dp(c, 14)
+                bottomMargin = Ui.dp(c, 8)
+            }
+            setOnClickListener { cb.onTogglePlayPause() }
+            tag = "playbtn"
+        }
+        col.addView(play)
+
+        // Info tabs as an Apple-style segmented control.
         val tabs = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, Ui.dp(c, 16), 0, Ui.dp(c, 8))
+            background = Ui.card(c, 10, Ui.CHIP)
+            setPadding(Ui.dp(c, 3), Ui.dp(c, 3), Ui.dp(c, 3), Ui.dp(c, 3))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = Ui.dp(c, 18); bottomMargin = Ui.dp(c, 12) }
         }
-        tabs.addView(Ui.chip(c, "歌詞", showLyrics) { onToggleInfoTab(true) })
-        tabs.addView(Ui.chip(c, "プロンプト・生成情報", !showLyrics) { onToggleInfoTab(false) })
+        fun segment(label: String, selected: Boolean, onClick: () -> Unit): TextView =
+            Ui.text(c, label, 14f, if (selected) Ui.TEXT else Ui.MUTED, bold = selected).apply {
+                gravity = Gravity.CENTER
+                if (selected) background = Ui.card(c, 8, Ui.CARD)
+                setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 8))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { onClick() }
+            }
+        tabs.addView(segment("歌詞", showLyrics) { onToggleInfoTab(true) })
+        tabs.addView(segment("プロンプト・生成情報", !showLyrics) { onToggleInfoTab(false) })
         col.addView(tabs)
         val body = if (showLyrics) {
             song.lyrics.ifEmpty { "歌詞はまだ付いていません。「入れる」で貼れます。" }
@@ -325,8 +465,9 @@ object Screens {
         }
         col.addView(Ui.text(c, body, 15f, Ui.TEXT))
 
-        col.addView(Ui.text(c, sleepLabel, 14f, Ui.ACCENT).apply {
-            setPadding(0, Ui.dp(c, 20), 0, 0)
+        col.addView(Ui.text(c, sleepLabel, 15f, Ui.ACCENT, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, Ui.dp(c, 22), 0, 0)
             setOnClickListener { cb.onSleepTimerTap() }
         })
         return Ui.scroll(c, col)
@@ -334,54 +475,67 @@ object Screens {
 
     // ---------- 入れる ----------
     fun inbox(c: Context, snap: LibrarySnapshot, cb: ScreenCallbacks): View {
+        Ui.applyTheme(c)
         val col = Ui.column(c).apply {
-            setPadding(Ui.dp(c, 20), Ui.dp(c, 16), Ui.dp(c, 20), Ui.dp(c, 96))
+            setBackgroundColor(Ui.BG)
+            setPadding(Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 96))
         }
+        col.addView(Ui.text(c, "入れる", 32f, Ui.TEXT, bold = true))
         if (snap.pending.isEmpty()) {
-            col.addView(Ui.text(c, "全部棚に入ってます", 19f, Ui.TEXT, bold = true))
+            col.addView(Ui.text(c, "全部棚に入ってます", 17f, Ui.TEXT, bold = true).apply {
+                setPadding(0, Ui.dp(c, 14), 0, 0)
+            })
             col.addView(Ui.text(c, "迷子の曲はありません。", 14f, Ui.MUTED))
             return Ui.scroll(c, col)
         }
-        col.addView(Ui.text(c, "未確定 ${snap.pending.size}件", 19f, Ui.TEXT, bold = true))
+        col.addView(Ui.text(c, "未確定 ${snap.pending.size}件", 15f, Ui.MUTED))
         for (item in snap.pending) {
             col.addView(pendingCard(c, item, snap, cb), LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = Ui.dp(c, 12) })
+            ).apply { topMargin = Ui.dp(c, 14) })
         }
         return Ui.scroll(c, col)
     }
 
     private fun pendingCard(c: Context, item: PendingItem, snap: LibrarySnapshot, cb: ScreenCallbacks): View {
         val card = Ui.column(c).apply {
-            background = Ui.card(c, 16, Ui.CARD)
-            setPadding(Ui.dp(c, 16), Ui.dp(c, 14), Ui.dp(c, 16), Ui.dp(c, 14))
+            background = Ui.card(c, 20, Ui.SURFACE)
+            setPadding(Ui.dp(c, 18), Ui.dp(c, 16), Ui.dp(c, 18), Ui.dp(c, 16))
         }
-        card.addView(Ui.text(c, item.fileName, 16f, Ui.TEXT, bold = true))
-        card.addView(Ui.text(
+        val head = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(Ui.artwork(c, item.fileName, 44, 8))
+        val headTexts = Ui.column(c).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(Ui.dp(c, 12), 0, 0, 0)
+        }
+        headTexts.addView(Ui.text(c, item.fileName, 16f, Ui.TEXT, bold = true))
+        headTexts.addView(Ui.text(
             c,
             "${Ui.formatDate(item.dateMs)} ・ ${Ui.formatDuration(item.durationMs)}",
             12f, Ui.MUTED,
         ))
-        card.addView(Ui.text(c, "束ね先", 13f, Ui.MUTED).apply {
-            setPadding(0, Ui.dp(c, 10), 0, Ui.dp(c, 4))
+        head.addView(headTexts)
+        card.addView(head)
+        card.addView(Ui.text(c, "束ね先", 13f, Ui.MUTED, bold = true).apply {
+            setPadding(0, Ui.dp(c, 12), 0, Ui.dp(c, 4))
         })
         val labels = listOf("新しい曲として棚へ") + snap.songs.map { it.song.title }
         val spinner = Spinner(c).apply {
             adapter = ArrayAdapter(c, android.R.layout.simple_spinner_dropdown_item, labels)
         }
         card.addView(spinner)
-        val row = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(Button(c).apply {
-            text = "歌詞・プロンプトを貼る"
-            setOnClickListener { cb.onPastePending(item) }
-        })
-        row.addView(Button(c).apply {
-            text = "棚へ送る"
-            setOnClickListener {
-                val idx = spinner.selectedItemPosition
-                val target = if (idx <= 0) null else snap.songs.getOrNull(idx - 1)?.song?.id
-                cb.onResolvePending(item, target)
-            }
+        val row = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(c, 12), 0, 0)
+        }
+        row.addView(Ui.secondaryButton(c, "歌詞・プロンプトを貼る") { cb.onPastePending(item) })
+        row.addView(Ui.primaryButton(c, "棚へ送る") {
+            val idx = spinner.selectedItemPosition
+            val target = if (idx <= 0) null else snap.songs.getOrNull(idx - 1)?.song?.id
+            cb.onResolvePending(item, target)
         })
         card.addView(row)
         return card

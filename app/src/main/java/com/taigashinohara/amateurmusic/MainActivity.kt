@@ -62,7 +62,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private var controller: MediaController? = null
 
     private lateinit var contentFrame: FrameLayout
-    private lateinit var tabBar: LinearLayout
+    private lateinit var tabBar: FrameLayout
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -81,6 +81,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Ui.applyTheme(this)
         library = Library(LibraryStore.create(this))
 
         val root = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
@@ -128,17 +129,30 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     // ---------- rendering ----------
 
-    private fun buildTabBar(): LinearLayout {
+    /** Apple Music–style tab bar: translucent surface, hairline on top, red selection. */
+    private fun buildTabBar(): FrameLayout {
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(Ui.TAB_BAR_BG)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 62),
+            ).apply { gravity = Gravity.BOTTOM }
+        }
+        val hairline = View(this).apply {
+            setBackgroundColor(Ui.HAIRLINE)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 1),
+            ).apply { gravity = Gravity.TOP }
+        }
+        container.addView(hairline)
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Ui.CARD)
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 60),
-            ).apply { gravity = Gravity.BOTTOM }
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
         }
         listOf("棚", "いま", "入れる").forEachIndexed { i, label ->
-            val tv = Ui.text(this, label, 16f, Ui.MUTED, bold = false).apply {
+            val tv = Ui.text(this, label, 12f, Ui.MUTED, bold = false).apply {
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
                 setOnClickListener { tab = i; render() }
@@ -146,7 +160,8 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             tv.tag = "tab-$i"
             bar.addView(tv)
         }
-        return bar
+        container.addView(bar)
+        return container
     }
 
     fun refresh() {
@@ -185,11 +200,12 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             else -> Screens.inbox(this, snap, this)
         }
         contentFrame.addView(view)
+        val glyphs = listOf("♫", "▶", "⬇")
         for (i in 0..2) {
             val tv = tabBar.findViewWithTag<TextView>("tab-$i") ?: continue
             val active = i == tab
             val dot = if (i == 2 && snap.pending.isNotEmpty()) " ●" else ""
-            tv.text = listOf("棚", "いま", "入れる")[i] + dot
+            tv.text = glyphs[i] + "\n" + listOf("棚", "いま", "入れる")[i] + dot
             tv.setTextColor(if (active) Ui.ACCENT else Ui.MUTED)
             tv.setTypeface(tv.typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
         }
