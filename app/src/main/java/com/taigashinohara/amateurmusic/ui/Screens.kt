@@ -145,7 +145,12 @@ object Ui {
         }
         // DR-07: track = SCRUB at ~35% strength over BG, visible on both
         // plain BG and the tinted ambient gradient.
-        TRACK = mix(SCRUB, BG, 0.65f)
+        // v0.6.0: in dark mode mixing toward the (black) BG crushed the
+        // track to #3D3D3F — on the dark ambient gradient of the field
+        // screenshot the scrubber was a lone white dash with no visible
+        // track. Dark mixes toward black only slightly, keeping a clear
+        // mid-gray line on the tint.
+        TRACK = if (dark) mix(SCRUB, Color.BLACK, 0.30f) else mix(SCRUB, BG, 0.65f)
     }
 
     fun isDark(): Boolean = dark
@@ -304,7 +309,9 @@ object Screens {
         Ui.applyTheme(c)
         val col = Ui.column(c).apply {
             setBackgroundColor(Ui.BG)
-            setPadding(Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 96))
+            // Bottom clearance for the bars comes from the host's content
+            // insets (v0.6.0); this padding is only breathing room.
+            setPadding(Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 24))
         }
         // Large title, Apple Music "Library" style, with the settings gear
         // MOCK_v1 promised (取り込み置き場の許可だけ) at the top right.
@@ -539,9 +546,11 @@ object Screens {
         Ui.applyTheme(c)
         val col = Ui.column(c).apply {
             setBackgroundColor(Ui.BG)
-            // DR-06: bottom padding clears the tab bar (62dp) with room to
-            // spare, so at full scroll the last line rests fully above it.
-            setPadding(Ui.dp(c, 24), Ui.dp(c, 20), Ui.dp(c, 24), Ui.dp(c, 140))
+            // DR-06's in-column 140dp clearance is superseded (v0.6.0):
+            // the host now ends the whole content area above the tab bar
+            // (and the mini player), so nothing here can slide under a
+            // bar at any scroll position. This padding is breathing room.
+            setPadding(Ui.dp(c, 24), Ui.dp(c, 20), Ui.dp(c, 24), Ui.dp(c, 24))
         }
         val current = currentVersionId?.let { snap.version(it) }
         val song = current?.let { snap.song(it.songId) }?.song ?: snap.resume?.let { snap.song(it.songId) }?.song
@@ -770,7 +779,8 @@ object Screens {
         Ui.applyTheme(c)
         val col = Ui.column(c).apply {
             setBackgroundColor(Ui.BG)
-            setPadding(Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 96))
+            // Bar clearance comes from the host's content insets (v0.6.0).
+            setPadding(Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 24))
         }
         col.addView(Ui.text(c, "入れる", Ui.TYPE_DISPLAY, Ui.TEXT, bold = true))
         if (snap.pending.isEmpty()) {
