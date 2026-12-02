@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- DR-08: no fake play glyph — the whole widget opens the app, and it
+     says so by its face (last song + its service/date). The artwork is an
+     ImageView whose bitmap the provider draws in the song's own color,
+     matching the in-app tile. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
@@ -8,15 +12,11 @@
     android:padding="12dp"
     android:background="@drawable/widget_bg">
 
-    <TextView
+    <ImageView
+        android:id="@+id/widget_art"
         android:layout_width="44dp"
         android:layout_height="44dp"
-        android:gravity="center"
-        android:background="@drawable/widget_artwork"
-        android:text="♪"
-        android:textSize="22sp"
-        android:textStyle="bold"
-        android:textColor="#FFFFFF" />
+        android:contentDescription="アートワーク" />
 
     <LinearLayout
         android:layout_width="wrap_content"
@@ -31,21 +31,14 @@
             android:text="アマチュアミュージック"
             android:textSize="15sp"
             android:textStyle="bold"
-            android:textColor="#000000" />
+            android:textColor="@color/widget_text" />
 
         <TextView
+            android:id="@+id/widget_sub"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="自分の生成曲の棚"
             android:textSize="12sp"
-            android:textColor="#8A8A8E" />
+            android:textColor="@color/widget_muted" />
     </LinearLayout>
-
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginStart="10dp"
-        android:text="▶"
-        android:textSize="20sp"
-        android:textColor="#3A3A3C" />
 </LinearLayout>
