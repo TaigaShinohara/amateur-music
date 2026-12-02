@@ -1,0 +1,43 @@
+package com.taigashinohara.amateurmusic
+
+import com.taigashinohara.amateurmusic.playback.PlaybackRules
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+/**
+ * Playback position rules (v0.5.0 playback audit PB-04 / PB-07). Pure JVM:
+ * no ExoPlayer exists in this environment, so the rules the player code
+ * delegates to are verified here instead.
+ */
+class PlaybackRulesTest {
+
+    @Test
+    fun finishedTrackResumesFromZero() {
+        // At the end, and within the end margin, the track counts as done.
+        assertEquals(0L, PlaybackRules.resumePosition(60_000L, 60_000L))
+        assertEquals(0L, PlaybackRules.resumePosition(59_500L, 60_000L))
+        assertEquals(0L, PlaybackRules.resumePosition(61_000L, 60_000L))
+    }
+
+    @Test
+    fun midTrackPositionIsKeptForResume() {
+        assertEquals(42_000L, PlaybackRules.resumePosition(42_000L, 60_000L))
+        assertEquals(0L, PlaybackRules.resumePosition(0L, 60_000L))
+        // Unknown duration (metadata missing): keep the position as-is.
+        assertEquals(42_000L, PlaybackRules.resumePosition(42_000L, 0L))
+    }
+
+    @Test
+    fun switchPositionNeverLandsAtOrPastNewVersionEnd() {
+        // Old position beyond the shorter new version: clamp inside it.
+        assertEquals(29_000L, PlaybackRules.switchPosition(50_000L, 30_000L))
+        // Position inside the new version: unchanged.
+        assertEquals(10_000L, PlaybackRules.switchPosition(10_000L, 30_000L))
+    }
+
+    @Test
+    fun switchPositionWithUnknownDurationKeepsPosition() {
+        assertEquals(50_000L, PlaybackRules.switchPosition(50_000L, 0L))
+        assertEquals(0L, PlaybackRules.switchPosition(0L, 30_000L))
+    }
+}

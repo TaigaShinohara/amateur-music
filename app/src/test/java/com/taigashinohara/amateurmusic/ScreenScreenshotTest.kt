@@ -72,6 +72,16 @@ class ScreenScreenshotTest {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
+    private fun findText(root: View, text: String): TextView? {
+        if (root is TextView && root.text?.toString() == text) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findText(root.getChildAt(i), text)?.let { return it }
+            }
+        }
+        return null
+    }
+
     @Test
     fun shelfShowsResumeCardAndSongs_notBlank() {
         val activity = launch(permissionAsked = true)
@@ -79,10 +89,22 @@ class ScreenScreenshotTest {
         assertTrue("content height > 0", root.height > 0)
         val texts = allTexts(root)
         assertTrue("app title", texts.any { it.contains("アマチュアミュージック") })
+        // DR-01 regression: the large title must fit on ONE line (at 34sp
+        // it wrapped mid-word as 「アマチュアミュー／ジック」).
+        val title = findText(root, "アマチュアミュージック")
+        assertTrue("app title view exists", title != null)
+        assertTrue("app title on one line (DR-01)", title!!.lineCount == 1)
         assertTrue("resume card", texts.any { it == "続きから" || it == "続き" })
         assertTrue("sample song listed", texts.any { it.contains("雨の日のテーマ") })
         assertTrue("filter chips", texts.any { it == "★だけ" })
         assertTrue("settings gear (R2-02)", texts.any { it == "⚙" })
+        // DR-04: the resume song shows in the resume card and the mini
+        // player only — it is no longer repeated as the first list row.
+        assertTrue(
+            "resume song not repeated in list (DR-04)",
+            texts.count { it == "雨の日のテーマ（サンプル）" } == 2,
+        )
+        assertTrue("section heading without chip duplication (DR-04)", texts.any { it == "新着" })
         val mini = activity.window.decorView.findViewWithTag<View>("miniplayer")
         assertTrue("mini player visible on shelf (v0.4.0)", mini != null && mini.visibility == View.VISIBLE)
         shot(activity, "shelf")
@@ -103,7 +125,7 @@ class ScreenScreenshotTest {
     fun nowScreenShowsPlayerControls() {
         val activity = launch(permissionAsked = true)
         clickTab(activity, 1)
-        val texts = allTexts(activity.window.decorView)
+        var texts = allTexts(activity.window.decorView)
         assertTrue("song title", texts.any { it.contains("雨の日のテーマ") })
         assertTrue("lyrics tab", texts.any { it == "歌詞" })
         assertTrue("prompt tab", texts.any { it == "プロンプト・生成情報" })
@@ -112,6 +134,15 @@ class ScreenScreenshotTest {
         assertTrue("unbundle link (R2-01)", texts.any { it.contains("入れるへ戻す") })
         val mini = activity.window.decorView.findViewWithTag<View>("miniplayer")
         assertTrue("mini player hidden on now screen (v0.4.0)", mini != null && mini.visibility == View.GONE)
+        // PB-02 regression: switching versions before anything has played
+        // (no controller in tests, empty queue on a device) must still
+        // select the tapped version — the golden shows the v2 chip lit.
+        val v2 = findText(activity.window.decorView, "v2")
+        assertTrue("v2 chip exists", v2 != null)
+        v2!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        texts = allTexts(activity.window.decorView)
+        assertTrue("still on the song after version tap", texts.any { it.contains("雨の日のテーマ") })
         shot(activity, "now")
     }
 
@@ -122,6 +153,10 @@ class ScreenScreenshotTest {
         val texts = allTexts(activity.window.decorView)
         assertTrue("pending count", texts.any { it.contains("未確定") })
         assertTrue("pending file", texts.any { it.contains("audio_20251201_night.wav") })
+        // DR-05: both card actions exist; the golden shows them stacked
+        // inside the card instead of overflowing its right edge.
+        assertTrue("paste button (DR-05)", texts.any { it == "歌詞・プロンプトを貼る" })
+        assertTrue("send-to-shelf button (DR-05)", texts.any { it == "棚へ送る" })
         shot(activity, "inbox")
     }
 }
