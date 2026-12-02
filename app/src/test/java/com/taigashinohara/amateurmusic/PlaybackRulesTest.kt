@@ -40,4 +40,16 @@ class PlaybackRulesTest {
         assertEquals(50_000L, PlaybackRules.switchPosition(50_000L, 0L))
         assertEquals(0L, PlaybackRules.switchPosition(0L, 30_000L))
     }
+
+    @Test
+    fun startStalledOnlyWhenAskedToPlayButSilent() {
+        // play() accepted (playWhenReady) but nothing playing or loading:
+        // the silent stall the watchdog reports (v0.6.0).
+        assertEquals(true, PlaybackRules.startStalled(isPlaying = false, isBuffering = false, playWhenReady = true))
+        // Playing, or on its way: fine.
+        assertEquals(false, PlaybackRules.startStalled(isPlaying = true, isBuffering = false, playWhenReady = true))
+        assertEquals(false, PlaybackRules.startStalled(isPlaying = false, isBuffering = true, playWhenReady = true))
+        // A deliberate pause clears playWhenReady: never a stall.
+        assertEquals(false, PlaybackRules.startStalled(isPlaying = false, isBuffering = false, playWhenReady = false))
+    }
 }

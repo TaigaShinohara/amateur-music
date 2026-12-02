@@ -82,6 +82,18 @@ class ScreenScreenshotTest {
         return null
     }
 
+    /** Click the nearest ancestor that actually carries a click listener
+     *  (list rows put theirs on the row, not on the title text). */
+    private fun clickClickable(v: View) {
+        var cur: View? = v
+        while (cur != null && !cur.hasOnClickListeners()) {
+            cur = cur.parent as? View
+        }
+        assertTrue("clickable ancestor exists", cur != null)
+        cur!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
     @Test
     fun shelfShowsResumeCardAndSongs_notBlank() {
         val activity = launch(permissionAsked = true)
@@ -144,6 +156,39 @@ class ScreenScreenshotTest {
         texts = allTexts(activity.window.decorView)
         assertTrue("still on the song after version tap", texts.any { it.contains("雨の日のテーマ") })
         shot(activity, "now")
+    }
+
+    @Test
+    fun tappingSongPlaysInPlace_miniPlayerOpensNow() {
+        val activity = launch(permissionAsked = true)
+        // Tap a listed song (not the resume song) on the shelf.
+        val title = findText(activity.window.decorView, "駅前モーニング（サンプル）")
+        assertTrue("song row exists", title != null)
+        clickClickable(title!!)
+        // v0.6.0: no jump to the Now tab — the shelf stays on screen and
+        // the mini player appears carrying the tapped song (Apple Music
+        // style). Before, the tap switched tabs (and, with no controller,
+        // silently played nothing).
+        var texts = allTexts(activity.window.decorView)
+        assertTrue("still on shelf after tap", texts.any { it == "アマチュアミュージック" })
+        assertTrue("now screen not shown", texts.none { it == "プロンプト・生成情報" })
+        val mini = activity.window.decorView.findViewWithTag<View>("miniplayer")
+        assertTrue("mini player visible after tap", mini != null && mini.visibility == View.VISIBLE)
+        assertTrue(
+            "mini player shows the tapped song",
+            allTexts(mini!!).any { it == "駅前モーニング（サンプル）" },
+        )
+        // Tapping the mini player opens Now for that song.
+        mini.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        texts = allTexts(activity.window.decorView)
+        assertTrue("now screen opened from mini player", texts.any { it == "プロンプト・生成情報" })
+        assertTrue("now shows the tapped song", texts.any { it == "駅前モーニング（サンプル）" })
+        val miniAfter = activity.window.decorView.findViewWithTag<View>("miniplayer")
+        assertTrue(
+            "mini player hidden on now screen",
+            miniAfter != null && miniAfter.visibility == View.GONE,
+        )
     }
 
     @Test
