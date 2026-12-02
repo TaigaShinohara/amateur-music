@@ -277,8 +277,10 @@ object Screens {
         val titles = Ui.column(c).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        titles.addView(Ui.text(c, "アマチュアミュージック", 30f, Ui.TEXT, bold = true))
-        titles.addView(Ui.text(c, "自分の生成曲の棚", 15f, Ui.MUTED))
+        val titleTv = Ui.text(c, "アマチュアミュージック", 34f, Ui.TEXT, bold = true)
+        val subTv = Ui.text(c, "自分の生成曲の棚", 15f, Ui.MUTED)
+        titles.addView(titleTv)
+        titles.addView(subTv)
         titleRow.addView(titles)
         titleRow.addView(Ui.text(c, "⚙", 24f, Ui.MUTED).apply {
             gravity = Gravity.CENTER
@@ -380,13 +382,45 @@ object Screens {
         }
         if (filtered.isEmpty()) {
             col.addView(Ui.text(c, "ここにはまだ何もありません", 14f, Ui.MUTED))
+        } else {
+            // Section heading, Apple Music "Library" rhythm: bold header,
+            // then rows separated by hairlines that start at the artwork's
+            // right edge (text column), never under the artwork itself.
+            val heading = when (filter) {
+                ShelfFilter.RECENT -> "最近作った曲"
+                ShelfFilter.STARRED -> "★の曲"
+                ShelfFilter.UNHEARD -> "まだ聞いてない曲"
+            }
+            col.addView(Ui.text(c, heading, 20f, Ui.TEXT, bold = true).apply {
+                setPadding(0, Ui.dp(c, 16), 0, Ui.dp(c, 2))
+            })
+            val hairlinePx = (c.resources.displayMetrics.density * 0.5f).toInt().coerceAtLeast(1)
+            filtered.forEachIndexed { i, swv ->
+                col.addView(songRow(c, swv, cb))
+                if (i < filtered.lastIndex) {
+                    col.addView(View(c).apply {
+                        setBackgroundColor(Ui.HAIRLINE)
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, hairlinePx,
+                        ).apply { marginStart = Ui.dp(c, 64) } // 52 artwork + 12 gap
+                    })
+                }
+            }
         }
-        for (swv in filtered) {
-            col.addView(songRow(c, swv, cb), LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = Ui.dp(c, 4) })
+        val sv = Ui.scroll(c, col)
+        // Large-title collapse: as the shelf scrolls, the big title shrinks
+        // toward a compact size and the subtitle fades out (Apple Music
+        // large-title behavior, approximated on a plain ScrollView).
+        titleTv.pivotX = 0f
+        sv.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            if (titleTv.height > 0) titleTv.pivotY = titleTv.height.toFloat()
+            val f = (scrollY.toFloat() / Ui.dp(c, 90)).coerceIn(0f, 1f)
+            val s = 1f - 0.26f * f
+            titleTv.scaleX = s
+            titleTv.scaleY = s
+            subTv.alpha = 1f - f
         }
-        return Ui.scroll(c, col)
+        return sv
     }
 
     /** Apple Music track row: rounded artwork + bold title + gray sub line. */
@@ -395,6 +429,11 @@ object Screens {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(Ui.dp(c, 2), Ui.dp(c, 10), Ui.dp(c, 2), Ui.dp(c, 10))
+            // Press feedback: the platform ripple, like a Music list row.
+            val ta = TypedValue()
+            if (c.theme.resolveAttribute(android.R.attr.selectableItemBackground, ta, true)) {
+                setBackgroundResource(ta.resourceId)
+            }
             setOnClickListener { cb.onPlaySong(swv.song.id) }
         }
         row.addView(Ui.artwork(c, swv.song.id, 52, 8))
@@ -597,7 +636,7 @@ object Screens {
             setBackgroundColor(Ui.BG)
             setPadding(Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 96))
         }
-        col.addView(Ui.text(c, "入れる", 30f, Ui.TEXT, bold = true))
+        col.addView(Ui.text(c, "入れる", 34f, Ui.TEXT, bold = true))
         if (snap.pending.isEmpty()) {
             col.addView(Ui.text(c, "全部棚に入ってます", 17f, Ui.TEXT, bold = true).apply {
                 setPadding(0, Ui.dp(c, 14), 0, 0)
