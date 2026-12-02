@@ -308,28 +308,28 @@ object Screens {
         }
         // Large title, Apple Music "Library" style, with the settings gear
         // MOCK_v1 promised (取り込み置き場の許可だけ) at the top right.
-        val titleRow = LinearLayout(c).apply {
+        // The gear gets its own right-aligned row ABOVE the title (the iOS
+        // nav-row + large-title pattern): side by side, the gear's 48dp
+        // target (DR-03) stole enough width that even 30sp wrapped.
+        val gearRow = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.END
         }
-        val titles = Ui.column(c).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        // DR-01: 30sp (TYPE_DISPLAY) — at 34sp the app name wrapped mid-word
-        // (「アマチュアミュー／ジック」); 30sp keeps it on one line, and the
-        // collapse animation below is designed around that single line.
-        val titleTv = Ui.text(c, "アマチュアミュージック", Ui.TYPE_DISPLAY, Ui.TEXT, bold = true)
-        val subTv = Ui.text(c, "自分の生成曲の棚", 15f, Ui.MUTED)
-        titles.addView(titleTv)
-        titles.addView(subTv)
-        titleRow.addView(titles)
-        titleRow.addView(Ui.text(c, "⚙", 24f, Ui.MUTED).apply {
+        gearRow.addView(Ui.text(c, "⚙", 24f, Ui.MUTED).apply {
             gravity = Gravity.CENTER
             // DR-03: a full 48dp square touch target for the gear.
             layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
             setOnClickListener { cb.onPermissionSettings() }
         })
-        col.addView(titleRow)
+        col.addView(gearRow)
+        // DR-01: 30sp (TYPE_DISPLAY) at full content width — at 34sp the
+        // app name wrapped mid-word (「アマチュアミュー／ジック」); one
+        // line is guaranteed here, and the collapse animation below is
+        // designed around that single line.
+        val titleTv = Ui.text(c, "アマチュアミュージック", Ui.TYPE_DISPLAY, Ui.TEXT, bold = true)
+        val subTv = Ui.text(c, "自分の生成曲の棚", 15f, Ui.MUTED)
+        col.addView(titleTv)
+        col.addView(subTv)
 
         if (!permissionAsked) {
             val card = Ui.column(c).apply {
