@@ -29,7 +29,16 @@
             android:exported="true"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
-                <action android:name="androidx.media.session.MediaSessionService" />
+                <!-- Media3's SessionToken(Context, ComponentName) resolves the
+                     service by querying the PackageManager for THIS action
+                     (androidx.media3.session.MediaSessionService). The old
+                     androidx.media (Media2) string shipped through v0.6.0
+                     made the token constructor throw IllegalArgumentException
+                     ("Failed to resolve SessionToken ... Manifest doesn't
+                     declare one of either MediaSessionService ..."), so every
+                     MediaController connection failed before it started and
+                     no song could ever play on a real device. -->
+                <action android:name="androidx.media3.session.MediaSessionService" />
                 <action android:name="android.media.session.MediaButtonReceiver" />
             </intent-filter>
         </service>
