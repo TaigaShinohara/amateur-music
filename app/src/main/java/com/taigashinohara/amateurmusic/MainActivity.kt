@@ -65,6 +65,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private lateinit var contentFrame: FrameLayout
     private lateinit var tabBar: FrameLayout
+    private lateinit var miniPlayer: LinearLayout
+    private var miniPlayView: TextView? = null
+    private var miniVisible = false
+    private var lastPollPlaying = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -93,13 +97,15 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             )
         }
         root.addView(contentFrame)
+        miniPlayer = buildMiniPlayer()
+        root.addView(miniPlayer)
         tabBar = buildTabBar()
         root.addView(tabBar)
         setContentView(root)
         // Edge-to-edge: keep content clear of the status bar.
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            contentFrame.setPadding(0, bars.top, 0, 0)
+            contentFrame.setPadding(0, bars.top, 0, contentFrame.paddingBottom)
             insets
         }
 
@@ -129,6 +135,15 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private fun prefs() = getSharedPreferences("amateur", Context.MODE_PRIVATE)
 
+    /** Dialog buttons in the app palette: red confirm, gray cancel. */
+    private fun android.app.AlertDialog.styleDialogButtons() {
+        getButton(android.app.AlertDialog.BUTTON_POSITIVE)?.apply {
+            setTextColor(Ui.ACCENT)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        getButton(android.app.AlertDialog.BUTTON_NEGATIVE)?.setTextColor(Ui.MUTED)
+    }
+
     // ---------- rendering ----------
 
     /** Apple Music–style tab bar: translucent surface, hairline on top, red selection. */
@@ -154,7 +169,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             )
         }
         listOf("棚", "いま", "入れる").forEachIndexed { i, label ->
-            val tv = Ui.text(this, label, 12f, Ui.MUTED, bold = false).apply {
+            val tv = Ui.text(this, label, 11f, Ui.MUTED, bold = false).apply {
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
                 setOnClickListener { tab = i; render() }
@@ -177,6 +192,86 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 render()
             }
         }
+    }
+
+    /**
+     * Mini player (v0.4.0): the Apple Music signature bar floating just
+     * above the tab bar — small artwork, title, play/pause; tap opens いま.
+     * Shown whenever something is loaded, except on the いま screen itself.
+     * No real background blur is available to plain Views, so the surface is
+     * a near-opaque tint with a hairline edge (same approach as the tab bar).
+     */
+    private fun buildMiniPlayer(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = Ui.dp(this@MainActivity, 14).toFloat()
+                setColor(Ui.MINI_BG)
+                setStroke(1, Ui.HAIRLINE)
+            }
+            elevation = Ui.dp(this@MainActivity, 8).toFloat()
+            setPadding(
+                Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 8),
+                Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 8),
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 58),
+            ).apply {
+                gravity = Gravity.BOTTOM
+                leftMargin = Ui.dp(this@MainActivity, 10)
+                rightMargin = Ui.dp(this@MainActivity, 10)
+                bottomMargin = Ui.dp(this@MainActivity, 70) // 62 tab bar + 8 gap
+            }
+            tag = "miniplayer"
+            visibility = View.GONE
+            setOnClickListener { tab = 1; render() }
+        }
+        return bar
+    }
+
+    private fun updateMiniPlayer(snap: LibrarySnapshot) {
+        val version = currentVersionId?.let { snap.version(it) }
+        val song = version?.let { snap.song(it.songId) }?.song
+        miniVisible = tab != 1 && song != null
+        miniPlayer.visibility = if (miniVisible) View.VISIBLE else View.GONE
+        contentFrame.setPadding(
+            0, contentFrame.paddingTop, 0,
+            if (miniVisible) Ui.dp(this, 68) else 0,
+        )
+        miniPlayView = null
+        if (song == null) return
+        miniPlayer.removeAllViews()
+        val art = Ui.artwork(this, song.id, 42, 6).apply {
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 42), Ui.dp(this@MainActivity, 42))
+        }
+        miniPlayer.addView(art)
+        val texts = Ui.column(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(Ui.dp(this@MainActivity, 10), 0, Ui.dp(this@MainActivity, 6), 0)
+        }
+        texts.addView(Ui.text(this, song.title, 15f, Ui.TEXT, bold = true).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        val sub = listOf(song.service, Ui.formatDate(song.createdAtMs))
+            .filter { it.isNotEmpty() }.joinToString(" ・ ")
+        texts.addView(Ui.text(this, sub, 12f, Ui.MUTED).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        miniPlayer.addView(texts)
+        val play = Ui.text(
+            this, if (controller?.isPlaying == true) "❚❚" else "▶", 22f, Ui.TEXT, bold = true,
+        ).apply {
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                Ui.dp(this@MainActivity, 52), ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setOnClickListener { onTogglePlayPause() }
+        }
+        miniPlayView = play
+        miniPlayer.addView(play)
     }
 
     private fun render() {
@@ -208,10 +303,18 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             val tv = tabBar.findViewWithTag<TextView>("tab-$i") ?: continue
             val active = i == tab
             val dot = if (i == 2 && snap.pending.isNotEmpty()) " ●" else ""
-            tv.text = glyphs[i] + "\n" + listOf("棚", "いま", "入れる")[i] + dot
+            // Icon larger than its label, Apple Music tab proportions.
+            val label = glyphs[i] + "\n" + listOf("棚", "いま", "入れる")[i] + dot
+            val span = android.text.SpannableString(label)
+            span.setSpan(
+                android.text.style.RelativeSizeSpan(1.7f), 0, glyphs[i].length,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+            tv.text = span
             tv.setTextColor(if (active) Ui.ACCENT else Ui.MUTED)
             tv.setTypeface(tv.typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
         }
+        updateMiniPlayer(snap)
     }
 
     // ---------- import ----------
@@ -283,15 +386,33 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         mainHandler.post(object : Runnable {
             override fun run() {
                 val c = controller
+                if (c != null) {
+                    miniPlayView?.text = if (c.isPlaying) "❚❚" else "▶"
+                    if (c.isPlaying != lastPollPlaying) {
+                        lastPollPlaying = c.isPlaying
+                        // Artwork breathes with playback: full size while
+                        // playing, settled smaller when paused.
+                        if (tab == 1) {
+                            val target = if (c.isPlaying) 1f else 0.86f
+                            contentFrame.findViewWithTag<View>("artwork")?.animate()
+                                ?.scaleX(target)?.scaleY(target)
+                                ?.setDuration(450)
+                                ?.setInterpolator(android.view.animation.OvershootInterpolator(0.7f))
+                                ?.start()
+                        }
+                    }
+                }
                 if (c != null && tab == 1) {
                     val seek = contentFrame.findViewWithTag<SeekBar>("seek")
                     val remain = contentFrame.findViewWithTag<TextView>("remain")
+                    val elapsed = contentFrame.findViewWithTag<TextView>("elapsed")
                     val play = contentFrame.findViewWithTag<TextView>("playbtn")
                     if (seek != null && !seek.isPressed) seek.progress = c.currentPosition.toInt()
                     if (remain != null) {
                         val left = (c.duration - c.currentPosition).coerceAtLeast(0)
-                        remain.text = "残り ${Ui.formatDuration(left)}"
+                        remain.text = "-${Ui.formatDuration(left)}"
                     }
+                    if (elapsed != null) elapsed.text = Ui.formatDuration(c.currentPosition)
                     if (play != null) play.text = if (c.isPlaying) "❚❚" else "▶"
                     val now = System.currentTimeMillis()
                     if (c.isPlaying && now - lastResumeSaveMs > 5_000) {
@@ -378,6 +499,24 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         render()
     }
 
+    /** Transport buttons on いま: walk the existing shelf-order playlist —
+     *  the same queue the lock-screen next/previous already uses. */
+    override fun onNextTrack() {
+        try {
+            controller?.seekToNext()
+        } catch (_: Exception) {
+            // No live session (e.g. JVM tests): nothing to skip.
+        }
+    }
+
+    override fun onPreviousTrack() {
+        try {
+            controller?.seekToPrevious()
+        } catch (_: Exception) {
+            // No live session (e.g. JVM tests): nothing to skip.
+        }
+    }
+
     override fun onSelectVersion(versionId: String) {
         val c = controller ?: return
         val item = mediaItem(versionId) ?: return
@@ -449,7 +588,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 .setTitle("取り込みの設定")
                 .setMessage("ダウンロードした曲の取り込みは有効です。新しい曲は自動で棚に入ります。")
                 .setPositiveButton("OK", null)
-                .show()
+                .show().apply { styleDialogButtons() }
             return
         }
         val asked = prefs().getBoolean("permissionAsked", false)
@@ -472,7 +611,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     }
                 }
                 .setNegativeButton("やめる", null)
-                .show()
+                .show().apply { styleDialogButtons() }
         }
     }
 
@@ -501,7 +640,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 }
             }
             .setNegativeButton("やめる", null)
-            .show()
+            .show().apply { styleDialogButtons() }
     }
 
     override fun onEditSongText(song: Song) {
@@ -538,7 +677,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 }
             }
             .setNegativeButton("やめる", null)
-            .show()
+            .show().apply { styleDialogButtons() }
     }
 
     // ---------- inbox ----------
@@ -570,7 +709,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 }
             }
             .setNegativeButton("やめる", null)
-            .show()
+            .show().apply { styleDialogButtons() }
     }
 
     override fun onResolvePending(item: PendingItem, targetSongId: String?) {
