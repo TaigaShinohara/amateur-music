@@ -3,14 +3,23 @@ package com.taigashinohara.amateurmusic.ui
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -30,6 +39,8 @@ interface ScreenCallbacks {
     fun onPlaySong(songId: String)
     fun onOpenNow()
     fun onTogglePlayPause()
+    fun onNextTrack()
+    fun onPreviousTrack()
     fun onSelectVersion(versionId: String)
     fun onToggleStar(songId: String)
     fun onSeekTo(positionMs: Long)
@@ -66,6 +77,9 @@ object Ui {
     var CHIP = 0xFFF2F2F7.toInt()
     var HAIRLINE = 0xFFE5E5EA.toInt()
     var TAB_BAR_BG = 0xE6FFFFFF.toInt() // translucent white (blur-like)
+    var SCRUB = 0xFF636366.toInt() // seek fill: strong gray, Apple Music scrubber
+    var GRABBER = 0xFFC7C7CC.toInt() // Now Playing sheet grabber pill
+    var MINI_BG = 0xF7F2F2F7.toInt() // mini player surface (near-opaque, blur-like)
 
     private var dark = false
 
@@ -82,6 +96,9 @@ object Ui {
             CHIP = 0xFF1C1C1E.toInt()
             HAIRLINE = 0xFF38383A.toInt()
             TAB_BAR_BG = 0xE6000000.toInt()
+            SCRUB = 0xFFAEAEB2.toInt()
+            GRABBER = 0xFF48484A.toInt()
+            MINI_BG = 0xF71C1C1E.toInt()
         } else {
             BG = 0xFFFFFFFF.toInt()
             CARD = 0xFFFFFFFF.toInt()
@@ -92,6 +109,9 @@ object Ui {
             CHIP = 0xFFF2F2F7.toInt()
             HAIRLINE = 0xFFE5E5EA.toInt()
             TAB_BAR_BG = 0xE6FFFFFF.toInt()
+            SCRUB = 0xFF636366.toInt()
+            GRABBER = 0xFFC7C7CC.toInt()
+            MINI_BG = 0xF7F2F2F7.toInt()
         }
     }
 
@@ -122,19 +142,63 @@ object Ui {
             setOnClickListener { onClick() }
         }
 
-    /** Rounded-square artwork tile with a music-note glyph, colored per song. */
+    /**
+     * Artwork palette (v0.4.0): the app has no jacket photos, so tiles stay
+     * color fields — but desaturated, calm tones (UX review R2 note: the old
+     * 8-color rainbow palette was noisy). The screen stays quiet; the red
+     * accent remains the only loud color.
+     */
+    private val ARTWORK_PALETTE = intArrayOf(
+        0xFFB45A63.toInt(), // dusty rose
+        0xFF7D6396.toInt(), // muted plum
+        0xFF5B7DA3.toInt(), // slate blue
+        0xFF63917A.toInt(), // sage
+        0xFFB07E46.toInt(), // ochre
+        0xFF5E8C8A.toInt(), // steel teal
+        0xFFAE6248.toInt(), // terracotta
+        0xFF76708C.toInt(), // lavender gray
+    )
+
+    fun artworkBaseColor(seed: String): Int =
+        ARTWORK_PALETTE[(seed.hashCode() and Int.MAX_VALUE) % ARTWORK_PALETTE.size]
+
+    /** Blend [color] toward [target] by [t] (0 = color, 1 = target). */
+    fun mix(color: Int, target: Int, t: Float): Int {
+        fun ch(shift: Int): Int {
+            val a = (color shr shift) and 0xFF
+            val b = (target shr shift) and 0xFF
+            return (a + (b - a) * t).toInt().coerceIn(0, 255)
+        }
+        return (0xFF shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+    }
+
+    /** Rounded-square artwork tile: subtle top-left light gradient over the
+     *  song's calm base color, so the tile reads as a surface, not a sticker. */
     fun artwork(c: Context, seed: String, sizeDp: Int, radiusDp: Int = 10): TextView {
-        val palette = intArrayOf(
-            0xFFFA243C.toInt(), 0xFFBF5AF2.toInt(), 0xFF0A84FF.toInt(),
-            0xFF30D158.toInt(), 0xFFFF9F0A.toInt(), 0xFF64D2FF.toInt(),
-            0xFFFF375F.toInt(), 0xFF5E5CE6.toInt(),
-        )
-        val color = palette[(seed.hashCode() and Int.MAX_VALUE) % palette.size]
+        val base = artworkBaseColor(seed)
+        val grad = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(mix(base, Color.WHITE, 0.20f), base, mix(base, Color.BLACK, 0.13f)),
+        ).apply { cornerRadius = dp(c, radiusDp).toFloat() }
         return text(c, "♪", (sizeDp * 0.45f), Color.WHITE, bold = true).apply {
             gravity = Gravity.CENTER
-            background = card(c, radiusDp, color)
+            background = grad
             layoutParams = LinearLayout.LayoutParams(dp(c, sizeDp), dp(c, sizeDp))
         }
+    }
+
+    /**
+     * Now Playing ambient background (v0.4.0): the artwork color, washed out
+     * toward the theme background, fading to plain BG by mid-screen — the
+     * blurred-artwork glow Apple Music puts behind the player.
+     */
+    fun ambientGradient(seed: String): GradientDrawable {
+        val base = artworkBaseColor(seed)
+        val tint = if (dark) mix(base, Color.BLACK, 0.42f) else mix(base, Color.WHITE, 0.52f)
+        return GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(tint, mix(tint, BG, 0.55f), BG),
+        )
     }
 
     /** Filled red pill button (primary action). */
