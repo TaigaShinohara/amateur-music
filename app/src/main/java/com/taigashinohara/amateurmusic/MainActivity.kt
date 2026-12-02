@@ -18,6 +18,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
@@ -25,6 +26,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -38,6 +40,7 @@ import com.taigashinohara.amateurmusic.data.PendingItem
 import com.taigashinohara.amateurmusic.data.SampleData
 import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongVersion
+import com.taigashinohara.amateurmusic.playback.PlaybackRules
 import com.taigashinohara.amateurmusic.playback.PlaybackService
 import com.taigashinohara.amateurmusic.playback.SleepTimer
 import com.taigashinohara.amateurmusic.ui.ScreenCallbacks
@@ -62,6 +65,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
+    private var connecting = false
+    private var pollingStarted = false
+    private var destroyed = false
 
     private lateinit var contentFrame: FrameLayout
     private lateinit var tabBar: FrameLayout
@@ -89,6 +95,20 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         super.onCreate(savedInstanceState)
         Ui.applyTheme(this)
         library = Library(LibraryStore.create(this))
+        // Rotation recreates the activity; without this the selected tab and
+        // a running sleep timer silently reset (playback audit, v0.5.0).
+        if (savedInstanceState != null) {
+            tab = savedInstanceState.getInt("tab", 0)
+            val mins = savedInstanceState.getInt("sleepMinutes", -1)
+            sleepMinutes = if (mins > 0) mins else null
+            sleepMinutes?.let { m ->
+                // Re-arm for the full length from now: the pre-rotation
+                // elapsed time is not tracked.
+                val delay = SleepTimer.deadlineMs(System.currentTimeMillis(), m) -
+                    System.currentTimeMillis()
+                mainHandler.postDelayed(sleepRunnable, delay)
+            }
+        }
 
         val root = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
         contentFrame = FrameLayout(this).apply {
@@ -122,8 +142,19 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         scanAndRefresh()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("tab", tab)
+        outState.putInt("sleepMinutes", sleepMinutes ?: -1)
+    }
+
     override fun onDestroy() {
         saveResumeNow()
+        // Stop the 500ms polling loop and any pending sleep-timer callback
+        // with this instance: before this fix, every rotation left another
+        // loop running forever against a detached view hierarchy.
+        destroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         try {
             contentResolver.unregisterContentObserver(mediaObserver)
         } catch (_: Exception) {
@@ -135,10 +166,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private fun prefs() = getSharedPreferences("amateur", Context.MODE_PRIVATE)
 
-    /** Dialog buttons in the app palette: red confirm, gray cancel. */
+    /** Dialog buttons in the app palette: red confirm, gray cancel.
+     *  DR-02: the confirm label uses the deeper text-red for contrast. */
     private fun android.app.AlertDialog.styleDialogButtons() {
         getButton(android.app.AlertDialog.BUTTON_POSITIVE)?.apply {
-            setTextColor(Ui.ACCENT)
+            setTextColor(Ui.ACCENT_TEXT)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         }
         getButton(android.app.AlertDialog.BUTTON_NEGATIVE)?.setTextColor(Ui.MUTED)
@@ -169,7 +201,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             )
         }
         listOf("棚", "いま", "入れる").forEachIndexed { i, label ->
-            val tv = Ui.text(this, label, 11f, Ui.MUTED, bold = false).apply {
+            val tv = Ui.text(this, label, Ui.TYPE_MICRO, Ui.MUTED, bold = false).apply {
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
                 setOnClickListener { tab = i; render() }
@@ -206,7 +238,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = Ui.dp(this@MainActivity, 14).toFloat()
+                cornerRadius = Ui.dp(this@MainActivity, Ui.RADIUS_TILE).toFloat()
                 setColor(Ui.MINI_BG)
                 setStroke(1, Ui.HAIRLINE)
             }
@@ -242,7 +274,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         miniPlayView = null
         if (song == null) return
         miniPlayer.removeAllViews()
-        val art = Ui.artwork(this, song.id, 42, 6).apply {
+        val art = Ui.artwork(this, song.id, 42, Ui.RADIUS_TILE).apply {
             layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 42), Ui.dp(this@MainActivity, 42))
         }
         miniPlayer.addView(art)
@@ -348,11 +380,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     // ---------- playback ----------
 
     private fun connectController() {
+        if (connecting || controller != null) return
+        connecting = true
         try {
             connectControllerInner()
         } catch (_: Exception) {
             // No session service available (e.g. JVM tests): UI still works.
             controller = null
+            connecting = false
         }
     }
 
@@ -360,6 +395,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
         controllerFuture = MediaController.Builder(this, token).buildAsync()
         controllerFuture?.addListener({
+            connecting = false
             controller = try {
                 controllerFuture?.get()
             } catch (_: Exception) {
@@ -376,6 +412,25 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     updateWidgetTitle()
                     if (tab == 1) render()
                 }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    // Playback audit PB-01: a dead file (deleted/moved after
+                    // import) or an undecodable format used to fail silently
+                    // — the player just stopped, the UI kept showing the
+                    // song, and pressing play did nothing. Surface it, and
+                    // move on to the next queued song when there is one.
+                    Toast.makeText(
+                        this@MainActivity,
+                        "このファイルは再生できませんでした",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    val c = controller ?: return
+                    if (c.hasNextMediaItem()) {
+                        c.seekToNextMediaItem()
+                        c.prepare()
+                        c.play()
+                    }
+                }
             })
             startPositionPolling()
             render()
@@ -383,8 +438,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     private fun startPositionPolling() {
+        if (pollingStarted) return
+        pollingStarted = true
         mainHandler.post(object : Runnable {
             override fun run() {
+                if (destroyed) return
                 val c = controller
                 if (c != null) {
                     miniPlayView?.text = if (c.isPlaying) "❚❚" else "▶"
@@ -407,7 +465,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     val remain = contentFrame.findViewWithTag<TextView>("remain")
                     val elapsed = contentFrame.findViewWithTag<TextView>("elapsed")
                     val play = contentFrame.findViewWithTag<TextView>("playbtn")
-                    if (seek != null && !seek.isPressed) seek.progress = c.currentPosition.toInt()
+                    if (seek != null && !seek.isPressed) {
+                        // The bar's max starts from the stored metadata
+                        // duration, which can be 0 or stale for real files;
+                        // sync it to the player's actual duration.
+                        val dur = c.duration
+                        if (dur > 0 && seek.max != dur.toInt()) seek.max = dur.toInt()
+                        seek.progress = c.currentPosition.toInt()
+                    }
                     if (remain != null) {
                         val left = (c.duration - c.currentPosition).coerceAtLeast(0)
                         remain.text = "-${Ui.formatDuration(left)}"
@@ -430,7 +495,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         val versionId = c.currentMediaItem?.mediaId ?: return
         val snap = snapshot ?: return
         val version = snap.version(versionId) ?: return
-        val pos = c.currentPosition
+        // Playback audit PB-04: a track that ran to the end used to store
+        // its end as the resume point, so the next play finished instantly.
+        // PlaybackRules stores 0 for a finished track instead.
+        val dur = c.duration.takeIf { it > 0 } ?: version.durationMs
+        val pos = PlaybackRules.resumePosition(c.currentPosition, dur)
         io.execute { library.saveResume(version.songId, version.id, pos) }
     }
 
@@ -486,7 +555,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onTogglePlayPause() {
         val c = controller
-        if (c == null || c.mediaItemCount == 0) {
+        if (c == null) {
+            // Playback audit PB-08: if the session connection failed once,
+            // every later play tap used to do nothing at all. Retry the
+            // connection instead of failing silently.
+            connectController()
+            return
+        }
+        if (c.mediaItemCount == 0) {
             snapshot?.resume?.songId?.let { onPlaySong(it) }
             return
         }
@@ -494,6 +570,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             c.pause()
             saveResumeNow()
         } else {
+            // Playback audit PB-03: play() alone does not restart a player
+            // that ran to the end (STATE_ENDED) or stopped on an error
+            // (STATE_IDLE) — the button looked dead. Rewind / re-prepare
+            // first, then play.
+            when (c.playbackState) {
+                Player.STATE_ENDED -> c.seekToDefaultPosition()
+                Player.STATE_IDLE -> c.prepare()
+            }
             c.play()
         }
         render()
@@ -518,16 +602,33 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onSelectVersion(versionId: String) {
-        val c = controller ?: return
-        val item = mediaItem(versionId) ?: return
-        val pos = c.currentPosition
-        val idx = c.currentMediaItemIndex
-        if (c.mediaItemCount > 0) {
-            c.replaceMediaItem(idx, item)
-            c.seekTo(pos)
-            currentVersionId = versionId
-            io.execute {
-                snapshot?.version(versionId)?.let { v -> library.saveResume(v.songId, v.id, pos) }
+        val snap = snapshot ?: return
+        val target = snap.version(versionId) ?: return
+        // Playback audit PB-02: the selection is recorded first, whether or
+        // not anything is playing yet. Before this fix, tapping a version
+        // chip before the first play (empty queue) did nothing at all —
+        // the chip never even lit up, and play then started the old
+        // version. The resume point now follows the selection, so the
+        // next play starts this version at the carried-over position.
+        val pos = controller?.currentPosition
+            ?: snap.resume?.takeIf { it.songId == target.songId }?.positionMs
+            ?: 0L
+        // PB-07: never carry a position at/past the new version's end —
+        // seeking there ends playback instantly.
+        val clamped = PlaybackRules.switchPosition(pos, target.durationMs)
+        currentVersionId = versionId
+        io.execute { library.saveResume(target.songId, target.id, clamped) }
+        val c = controller
+        if (c != null && c.mediaItemCount > 0) {
+            // Swap the playing item only when the queue's current item is
+            // another version of the same song; otherwise the selection
+            // takes effect on the next play.
+            val currentSongId = c.currentMediaItem?.mediaId?.let { snap.version(it)?.songId }
+            if (currentSongId == target.songId) {
+                mediaItem(versionId)?.let { item ->
+                    c.replaceMediaItem(c.currentMediaItemIndex, item)
+                    c.seekTo(clamped)
+                }
             }
         }
         render()
@@ -724,9 +825,17 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private fun updateWidgetTitle(songId: String? = null) {
         val snap = snapshot ?: return
         val id = songId ?: currentVersionId?.let { snap.version(it)?.songId } ?: return
-        val title = snap.song(id)?.song?.title ?: return
+        val song = snap.song(id)?.song ?: return
+        // DR-08: the widget also gets the song id (for its per-song artwork
+        // color, matching the in-app tile) and a real subtitle line, so it
+        // no longer shows one fixed color / fixed tagline for every song.
+        val sub = listOf(song.service, Ui.formatDate(song.createdAtMs))
+            .filter { it.isNotEmpty() }.joinToString(" ・ ")
         getSharedPreferences("widget", Context.MODE_PRIVATE).edit()
-            .putString("nowTitle", title).apply()
+            .putString("nowTitle", song.title)
+            .putString("nowSongId", song.id)
+            .putString("nowSub", sub)
+            .apply()
         PlayerWidgetProvider.refreshAll(this)
     }
 }

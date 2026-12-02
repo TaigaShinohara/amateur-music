@@ -27,6 +27,12 @@ class PlaybackService : MediaSessionService() {
                 /* handleAudioFocus = */ true,
             )
             .setHandleAudioBecomingNoisy(true)
+            // Playback audit PB-06: local files are decoded on the CPU, so
+            // without a wake lock the device can suspend mid-song with the
+            // screen off and playback stalls. WAKE_MODE_LOCAL keeps the CPU
+            // awake while playing (needs the WAKE_LOCK permission, declared
+            // in the manifest).
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
         player = p
         session = MediaSession.Builder(this, p).build()

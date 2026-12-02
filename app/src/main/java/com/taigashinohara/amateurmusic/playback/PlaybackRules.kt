@@ -1,0 +1,42 @@
+package com.taigashinohara.amateurmusic.playback
+
+/**
+ * Pure position rules for playback, kept separate from the player so they
+ * can be unit-tested on the JVM (no real ExoPlayer exists there).
+ *
+ * Both rules exist because of real failure modes found in the v0.5.0
+ * playback audit:
+ * - A track that played to the end left its resume point at the very end,
+ *   so the next play started at the end and finished instantly.
+ * - Switching versions mid-track carried the old position into a shorter
+ *   new version; seeking past its end ended playback on the spot.
+ */
+object PlaybackRules {
+
+    /** Within this distance of the end, a track counts as finished. */
+    const val END_MARGIN_MS = 1_000L
+
+    /**
+     * Position to store as the resume point. A finished (or past-the-end)
+     * track restarts from 0 next time; anything else keeps its position.
+     * [durationMs] <= 0 means "unknown" — the position is kept as-is.
+     */
+    fun resumePosition(positionMs: Long, durationMs: Long): Long {
+        if (positionMs <= 0) return 0
+        if (durationMs > 0 && positionMs >= durationMs - END_MARGIN_MS) return 0
+        return positionMs
+    }
+
+    /**
+     * Position to carry into another version of the same song: never at or
+     * past the new version's end. [newDurationMs] <= 0 means "unknown" —
+     * the position is kept as-is.
+     */
+    fun switchPosition(positionMs: Long, newDurationMs: Long): Long {
+        if (positionMs <= 0) return 0
+        if (newDurationMs > 0) {
+            return positionMs.coerceAtMost((newDurationMs - END_MARGIN_MS).coerceAtLeast(0))
+        }
+        return positionMs
+    }
+}
