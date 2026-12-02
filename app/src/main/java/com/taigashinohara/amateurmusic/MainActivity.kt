@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -25,10 +26,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
@@ -41,6 +45,7 @@ import com.taigashinohara.amateurmusic.data.PendingItem
 import com.taigashinohara.amateurmusic.data.SampleData
 import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongVersion
+import com.taigashinohara.amateurmusic.playback.FallbackState
 import com.taigashinohara.amateurmusic.playback.PlaybackGate
 import com.taigashinohara.amateurmusic.playback.PlaybackRules
 import com.taigashinohara.amateurmusic.playback.PlaybackService
@@ -50,6 +55,7 @@ import com.taigashinohara.amateurmusic.ui.Screens
 import com.taigashinohara.amateurmusic.ui.ShelfFilter
 import com.taigashinohara.amateurmusic.ui.Ui
 import java.io.File
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity(), ScreenCallbacks {
@@ -73,6 +79,15 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     // and turns a dead connection into an on-screen error instead of the
     // silent no-op that shipped in v0.5.0 (see PlaybackGate).
     private val gate = PlaybackGate()
+    // v0.7.0: if the session connection fails for good, playback falls
+    // back to a local ExoPlayer held here (see FallbackState). One-way
+    // switch: while it is active the gate is never consulted again.
+    private val fallback = FallbackState()
+    private var localPlayer: ExoPlayer? = null
+    /** Short human-readable summary of the most recent connection
+     *  failure, shown in the error/fallback messages; the full exception
+     *  goes to the log (tag AmateurPlayback). */
+    private var lastConnectError: String? = null
     private var connectSeq = 0
     private var lastPlayRequestSongId: String? = null
     private var pollingStarted = false
@@ -190,6 +205,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         } catch (_: Exception) {
         }
         controllerFuture?.let { MediaController.releaseFuture(it) }
+        // The fallback player is owned by this activity: closing the
+        // screen ends its playback (the session player is unaffected).
+        localPlayer?.release()
+        localPlayer = null
         io.shutdown()
         super.onDestroy()
     }
@@ -336,7 +355,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         })
         miniPlayer.addView(texts)
         val play = Ui.text(
-            this, if (controller?.isPlaying == true) "❚❚" else "▶", 22f, Ui.TEXT, bold = true,
+            this, if (activePlayer()?.isPlaying == true) "❚❚" else "▶", 22f, Ui.TEXT, bold = true,
         ).apply {
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
@@ -362,13 +381,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             1 -> Screens.now(
                 this, snap,
                 currentVersionId = currentVersionId,
-                isPlaying = controller?.isPlaying == true,
+                isPlaying = activePlayer()?.isPlaying == true,
                 // v0.6.0: the resume position is only shown when it belongs
                 // to the version on screen. Before, any song's Now screen
                 // inherited the resume song's position (the field screenshot
                 // showed the sample song's 0:05 against a 3:53 song), which
                 // made a never-started player look "loaded at 0:05".
-                positionMs = controller?.currentPosition
+                positionMs = activePlayer()?.currentPosition
                     ?: (snap.resume?.takeIf { it.versionId == currentVersionId }?.positionMs ?: 0L),
                 showLyrics = showLyrics,
                 sleepLabel = SleepTimer.label(sleepMinutes),
@@ -437,11 +456,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             when (action) {
                 PlaybackGate.Action.Connect -> startConnectAttempt()
                 is PlaybackGate.Action.Execute -> executePlaySong(action.songId)
-                PlaybackGate.Action.ShowConnectError -> Toast.makeText(
-                    this,
-                    "再生の準備ができませんでした。もう一度お試しください",
-                    Toast.LENGTH_LONG,
-                ).show()
+                PlaybackGate.Action.ShowConnectError -> onSessionUnavailable()
             }
         }
     }
@@ -455,6 +470,8 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private val connectTimeoutRunnable = Runnable {
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
+        lastConnectError = "接続がタイムアウトしました"
+        Log.w(TAG, "MediaController connection timed out after ${CONNECT_TIMEOUT_MS}ms")
         if (!destroyed) applyGateActions(gate.onConnectTimeout())
     }
 
@@ -469,7 +486,16 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 mainHandler.removeCallbacks(connectTimeoutRunnable)
                 controller = try {
                     future.get()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    // v0.7.0 diagnostics: never swallow a connection
+                    // failure silently again (v0.6.0 caught the manifest
+                    // IllegalArgumentException and dropped it, which is
+                    // why the field failure could not be identified from
+                    // the device). Full exception to the log, short reason
+                    // kept for the on-screen message.
+                    val cause = (e as? ExecutionException)?.cause ?: e
+                    Log.e(TAG, "MediaController connection failed", cause)
+                    lastConnectError = shortConnectReason(cause)
                     null
                 }
                 val c = controller
@@ -477,6 +503,16 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     applyGateActions(gate.onConnectFailed())
                     return@addListener
                 }
+                if (fallback.onControllerConnected()) {
+                    // The fallback player already owns playback: a late
+                    // session connection must not take over (no double
+                    // playback, no queue theft). Release it and move on.
+                    Log.w(TAG, "controller connected while fallback is active; releasing it")
+                    controller = null
+                    MediaController.releaseFuture(future)
+                    return@addListener
+                }
+                lastConnectError = null
                 c.addListener(playerListener)
                 startPositionPolling()
                 // A play request queued while connecting runs NOW — this
@@ -485,11 +521,102 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 render()
             }, MoreExecutors.directExecutor())
             mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
-        } catch (_: Exception) {
-            // No session service available (e.g. JVM tests): a pending play
-            // request still ends in a visible error, not silence.
+        } catch (e: Exception) {
+            // Token construction itself can throw (through v0.6.0 the
+            // manifest's wrong service action made SessionToken throw
+            // IllegalArgumentException here, on every attempt). Log it and
+            // keep the reason — the gate turns it into a retry, then the
+            // fallback / visible error.
+            Log.e(TAG, "MediaController connection could not start", e)
+            lastConnectError = shortConnectReason(e)
             applyGateActions(gate.onConnectFailed())
         }
+    }
+
+    /** One-line reason for the screen; the full exception is in the log. */
+    private fun shortConnectReason(e: Throwable): String = when {
+        e is IllegalArgumentException &&
+            e.message?.contains("Failed to resolve SessionToken") == true ->
+            "再生サービスの宣言が見つかりません"
+        e is SecurityException -> "再生サービスの権限エラーです"
+        else -> e.message?.takeIf { it.isNotBlank() }?.take(48)
+            ?: e.javaClass.simpleName
+    }
+
+    private fun showConnectErrorToast() {
+        val reason = lastConnectError?.let { "（理由：$it）" } ?: ""
+        Toast.makeText(
+            this,
+            "再生の準備ができませんでした$reason",
+            Toast.LENGTH_LONG,
+        ).show()
+    }
+
+    // ---------- local fallback player (v0.7.0) ----------
+
+    /** The player every screen reads and controls: the session controller
+     *  normally, the local fallback player once it has taken over. Both
+     *  are Media3 [Player]s, so all transport code is shared. */
+    private fun activePlayer(): Player? =
+        if (fallback.active) localPlayer else controller
+
+    /**
+     * The session connection failed for good. If a song was waiting, it
+     * starts on the local fallback player instead of dying with the
+     * connection; with nothing waiting, the error is simply shown.
+     */
+    private fun onSessionUnavailable() {
+        val songId = fallback.onSessionUnavailable(lastPlayRequestSongId)
+        if (songId == null) {
+            showConnectErrorToast()
+            return
+        }
+        startFallbackPlayback(songId, announce = true)
+    }
+
+    /**
+     * Plays [songId] on the local fallback player. Honest limits, told to
+     * the user when the fallback takes over: no media notification / lock
+     * screen controls, and playback ends when this screen is closed,
+     * because the activity owns the player.
+     */
+    private fun startFallbackPlayback(songId: String, announce: Boolean) {
+        try {
+            ensureLocalPlayer()
+        } catch (e: Exception) {
+            Log.e(TAG, "local fallback player could not be created", e)
+            lastConnectError = shortConnectReason(e)
+            showConnectErrorToast()
+            return
+        }
+        if (announce) {
+            val reason = lastConnectError?.let { "（理由：$it）" } ?: ""
+            Toast.makeText(
+                this,
+                "再生サービスに接続できませんでした$reason。簡易再生します（画面を閉じると再生は止まります）",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+        executePlaySong(songId)
+    }
+
+    private fun ensureLocalPlayer(): ExoPlayer {
+        localPlayer?.let { return it }
+        val p = ExoPlayer.Builder(this)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                    .build(),
+                /* handleAudioFocus = */ true,
+            )
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
+            .build()
+        p.addListener(playerListener)
+        localPlayer = p
+        startPositionPolling()
+        return p
     }
 
     private val playerListener = object : Player.Listener {
@@ -515,7 +642,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 "このファイルは再生できませんでした",
                 Toast.LENGTH_LONG,
             ).show()
-            val c = controller ?: return
+            val c = activePlayer() ?: return
             if (c.hasNextMediaItem()) {
                 c.seekToNextMediaItem()
                 c.prepare()
@@ -556,7 +683,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     ).show()
                     return@post
                 }
-                applyGateActions(gate.requestPlay(songId))
+                // Once the fallback owns playback, requests never go back
+                // to the session funnel (no retries, no double playback).
+                if (fallback.routeForPlay() == FallbackState.Route.LOCAL) {
+                    startFallbackPlayback(songId, announce = false)
+                } else {
+                    applyGateActions(gate.requestPlay(songId))
+                }
             }
         }
     }
@@ -587,12 +720,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
     }
 
-    /** Executes a play the gate has cleared. Controller is expected to be
-     *  ready; if it was lost anyway, the request re-enters the funnel
-     *  instead of being dropped. */
+    /** Executes a play on the active player (session controller, or the
+     *  local fallback player once it has taken over). If the session
+     *  player was expected but lost anyway, the request re-enters the
+     *  funnel instead of being dropped. */
     private fun executePlaySong(songId: String) {
         val snap = snapshot ?: return
-        val c = controller ?: run {
+        val c = activePlayer() ?: run {
             applyGateActions(gate.requestPlay(songId))
             return
         }
@@ -635,7 +769,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         mainHandler.postDelayed(object : Runnable {
             override fun run() {
                 if (destroyed) return
-                val c = controller ?: return
+                val c = activePlayer() ?: return
                 if (PlaybackRules.startStalled(
                         isPlaying = c.isPlaying,
                         isBuffering = c.playbackState == Player.STATE_BUFFERING,
@@ -658,7 +792,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         mainHandler.post(object : Runnable {
             override fun run() {
                 if (destroyed) return
-                val c = controller
+                val c = activePlayer()
                 if (c != null) {
                     miniPlayView?.text = if (c.isPlaying) "❚❚" else "▶"
                     if (c.isPlaying != lastPollPlaying) {
@@ -706,7 +840,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     private fun saveResumeNow() {
-        val c = controller ?: return
+        val c = activePlayer() ?: return
         val versionId = c.currentMediaItem?.mediaId ?: return
         val snap = snapshot ?: return
         val version = snap.version(versionId) ?: return
@@ -746,7 +880,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onTogglePlayPause() {
-        val c = controller
+        val c = activePlayer()
         if (c != null && c.mediaItemCount > 0) {
             if (c.isPlaying) {
                 c.pause()
@@ -784,17 +918,17 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      *  the same queue the lock-screen next/previous already uses. */
     override fun onNextTrack() {
         try {
-            controller?.seekToNext()
+            activePlayer()?.seekToNext()
         } catch (_: Exception) {
-            // No live session (e.g. JVM tests): nothing to skip.
+            // No live player (e.g. JVM tests): nothing to skip.
         }
     }
 
     override fun onPreviousTrack() {
         try {
-            controller?.seekToPrevious()
+            activePlayer()?.seekToPrevious()
         } catch (_: Exception) {
-            // No live session (e.g. JVM tests): nothing to skip.
+            // No live player (e.g. JVM tests): nothing to skip.
         }
     }
 
@@ -807,7 +941,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         // the chip never even lit up, and play then started the old
         // version. The resume point now follows the selection, so the
         // next play starts this version at the carried-over position.
-        val pos = controller?.currentPosition
+        val pos = activePlayer()?.currentPosition
             ?: snap.resume?.takeIf { it.songId == target.songId }?.positionMs
             ?: 0L
         // PB-07: never carry a position at/past the new version's end —
@@ -815,7 +949,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         val clamped = PlaybackRules.switchPosition(pos, target.durationMs)
         currentVersionId = versionId
         io.execute { library.saveResume(target.songId, target.id, clamped) }
-        val c = controller
+        val c = activePlayer()
         if (c != null && c.mediaItemCount > 0) {
             // Swap the playing item only when the queue's current item is
             // another version of the same song; otherwise the selection
@@ -841,7 +975,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onSeekTo(positionMs: Long) {
-        controller?.seekTo(positionMs)
+        activePlayer()?.seekTo(positionMs)
     }
 
     override fun onSleepTimerTap() {
@@ -860,7 +994,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     private val sleepRunnable = Runnable {
-        controller?.pause()
+        activePlayer()?.pause()
         sleepMinutes = null
         if (tab == 1) render()
     }
@@ -922,10 +1056,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             .setPositiveButton("外す") { _, _ ->
                 if (currentVersionId == version.id) {
                     try {
-                        controller?.stop()
-                        controller?.clearMediaItems()
+                        activePlayer()?.stop()
+                        activePlayer()?.clearMediaItems()
                     } catch (_: Exception) {
-                        // No live session (e.g. JVM tests): nothing to stop.
+                        // No live player (e.g. JVM tests): nothing to stop.
                     }
                     currentVersionId = null
                 }
@@ -1037,6 +1171,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     companion object {
+        /** Log tag for connection diagnostics (v0.7.0): every connection
+         *  failure lands here with its full exception. */
+        const val TAG = "AmateurPlayback"
+
         // Bar geometry shared by the tab bar, the mini player and the
         // content insets, so the three can never drift into overlap.
         const val TAB_BAR_DP = 62
