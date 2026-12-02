@@ -47,5 +47,5 @@
         android:layout_marginStart="10dp"
         android:text="▶"
         android:textSize="20sp"
-        android:textColor="#FA243C" />
+        android:textColor="#3A3A3C" />
 </LinearLayout>
