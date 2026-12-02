@@ -491,9 +491,24 @@ object Screens {
         }
         val swv = snap.song(song.id)!!
 
-        // Big artwork, Now Playing style.
+        // Sheet grabber, like the Apple Music player sheet.
+        col.addView(View(c).apply {
+            background = Ui.card(c, 999, Ui.GRABBER)
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 36), Ui.dp(c, 5)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = Ui.dp(c, 16)
+            }
+        })
+
+        // Big artwork, Now Playing style. It sits slightly larger while
+        // playing and settles smaller when paused (Apple Music behavior);
+        // MainActivity animates the transition, this sets the resting state.
         val art = Ui.artwork(c, song.id, 264, 16).apply {
-            elevation = Ui.dp(c, 6).toFloat()
+            tag = "artwork"
+            elevation = Ui.dp(c, 12).toFloat()
+            val s = if (isPlaying) 1f else 0.86f
+            scaleX = s
+            scaleY = s
             layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 264), Ui.dp(c, 264)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 topMargin = Ui.dp(c, 8)
@@ -514,9 +529,11 @@ object Screens {
             setOnClickListener { cb.onToggleStar(song.id) }
         })
         col.addView(header)
+        // "Artist" line: who/what made it (service ・ model), gray under the
+        // bold title — the date lives in the info tab below.
         val subLine = listOf(
             song.service,
-            Ui.formatDate(song.createdAtMs),
+            song.model,
         ).filter { it.isNotEmpty() }.joinToString(" ・ ")
         col.addView(Ui.text(c, subLine, 17f, Ui.MUTED))
 
@@ -536,16 +553,18 @@ object Screens {
             setOnClickListener { cb.onUnbundleVersion(current) }
         })
 
-        // Thin seek bar, tinted like Apple Music's scrubber.
+        // Thumbless thin scrubber, Apple Music style: strong-gray elapsed
+        // fill on a hairline track, small gray time labels at both ends.
         val seek = SeekBar(c).apply {
             tag = "seek"
             max = (current.durationMs.coerceAtLeast(1)).toInt()
             progress = positionMs.toInt().coerceIn(0, max)
-            progressTintList = ColorStateList.valueOf(Ui.MUTED)
+            progressTintList = ColorStateList.valueOf(Ui.SCRUB)
             progressBackgroundTintList = ColorStateList.valueOf(Ui.HAIRLINE)
-            thumbTintList = ColorStateList.valueOf(Ui.MUTED)
+            thumb = null // no knob — the bar itself is the indicator
+            splitTrack = false
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 28),
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 20),
             ).apply { topMargin = Ui.dp(c, 18) }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -557,28 +576,51 @@ object Screens {
         }
         col.addView(seek)
         val remain = current.durationMs - positionMs
-        col.addView(Ui.text(c, "残り ${Ui.formatDuration(remain.coerceAtLeast(0))}", 12f, Ui.MUTED).apply {
+        val times = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = Ui.dp(c, 2) }
+        }
+        times.addView(Ui.text(c, Ui.formatDuration(positionMs), 12f, Ui.MUTED).apply {
+            tag = "elapsed"
+        })
+        times.addView(View(c).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+        times.addView(Ui.text(c, "-${Ui.formatDuration(remain.coerceAtLeast(0))}", 12f, Ui.MUTED).apply {
             tag = "remain"
             gravity = Gravity.END
         })
+        col.addView(times)
 
-        // The one big round play button.
-        val play = Ui.text(c, if (isPlaying) "❚❚" else "▶", 34f, Color.WHITE, bold = true).apply {
+        // Transport row, Apple Music spacing: prev / big plain play glyph /
+        // next, dark on the ambient background (no red circle).
+        val transport = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Ui.ACCENT)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = Ui.dp(c, 10); bottomMargin = Ui.dp(c, 4) }
+        }
+        fun skipButton(forward: Boolean, onClick: () -> Unit): ImageView =
+            ImageView(c).apply {
+                setImageDrawable(SkipDrawable(Ui.TEXT, forward))
+                layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 52), Ui.dp(c, 52)).apply {
+                    if (forward) marginStart = Ui.dp(c, 26) else marginEnd = Ui.dp(c, 26)
+                }
+                setPadding(Ui.dp(c, 9), Ui.dp(c, 9), Ui.dp(c, 9), Ui.dp(c, 9))
+                setOnClickListener { onClick() }
             }
-            elevation = Ui.dp(c, 4).toFloat()
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 76), Ui.dp(c, 76)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = Ui.dp(c, 14)
-                bottomMargin = Ui.dp(c, 8)
-            }
+        transport.addView(skipButton(false) { cb.onPreviousTrack() })
+        transport.addView(Ui.text(c, if (isPlaying) "❚❚" else "▶", 46f, Ui.TEXT, bold = true).apply {
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 84), Ui.dp(c, 84))
             setOnClickListener { cb.onTogglePlayPause() }
             tag = "playbtn"
-        }
-        col.addView(play)
+        })
+        transport.addView(skipButton(true) { cb.onNextTrack() })
+        col.addView(transport)
 
         // Info tabs as an Apple-style segmented control.
         val tabs = LinearLayout(c).apply {
@@ -626,7 +668,23 @@ object Screens {
             setPadding(0, Ui.dp(c, 22), 0, 0)
             setOnClickListener { cb.onSleepTimerTap() }
         })
-        return Ui.scroll(c, col)
+        // Ambient background: the artwork color washed toward BG, behind a
+        // transparent content column (v0.4.0).
+        col.setBackgroundColor(Color.TRANSPARENT)
+        val frame = FrameLayout(c).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setBackgroundColor(Ui.BG)
+        }
+        frame.addView(View(c).apply {
+            background = Ui.ambientGradient(song.id)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        })
+        frame.addView(Ui.scroll(c, col))
+        return frame
     }
 
     // ---------- 入れる ----------
@@ -696,4 +754,49 @@ object Screens {
         card.addView(row)
         return card
     }
+}
+
+/**
+ * Skip next/previous icon (triangle + bar), drawn with paths so it renders
+ * identically everywhere — the ⏮/⏭ glyphs are tofu on some fonts.
+ */
+class SkipDrawable(private val color: Int, private val forward: Boolean) : Drawable() {
+    override fun draw(canvas: Canvas) {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = this@SkipDrawable.color
+            style = Paint.Style.FILL
+        }
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        val top = b.top + h * 0.20f
+        val bottom = b.bottom - h * 0.20f
+        val midY = (top + bottom) / 2f
+        val barW = w * 0.13f
+        val triW = w * 0.60f
+        val path = Path()
+        if (forward) {
+            val triLeft = b.left + w * 0.06f
+            path.moveTo(triLeft, top)
+            path.lineTo(triLeft + triW, midY)
+            path.lineTo(triLeft, bottom)
+            path.close()
+            canvas.drawPath(path, paint)
+            val barRight = b.right - w * 0.06f
+            canvas.drawRect(barRight - barW, top, barRight, bottom, paint)
+        } else {
+            val triRight = b.right - w * 0.06f
+            path.moveTo(triRight, top)
+            path.lineTo(triRight - triW, midY)
+            path.lineTo(triRight, bottom)
+            path.close()
+            canvas.drawPath(path, paint)
+            val barLeft = b.left + w * 0.06f
+            canvas.drawRect(barLeft, top, barLeft + barW, bottom, paint)
+        }
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(colorFilter: ColorFilter?) {}
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
