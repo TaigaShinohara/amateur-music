@@ -53,6 +53,20 @@ class ScreenScreenshotTest {
         RuntimeEnvironment.getApplication()
             .getSharedPreferences("amateur", Context.MODE_PRIVATE)
             .edit().putBoolean("permissionAsked", permissionAsked).apply()
+        // These tests verify UI, not a live media session. Since the
+        // v0.7.0 manifest fix, the MediaController genuinely binds under
+        // Robolectric — but Robolectric's shadow delivers
+        // onServiceConnected with a null ComponentName, which NPEs inside
+        // Media3 (on a real device Android always passes the real
+        // component, so this cannot happen there). Declare the service
+        // unbindable so the connection fails cleanly through the app's
+        // normal error path instead of crashing the test looper.
+        shadowOf(RuntimeEnvironment.getApplication()).declareComponentUnbindable(
+            android.content.ComponentName(
+                RuntimeEnvironment.getApplication(),
+                com.taigashinohara.amateurmusic.playback.PlaybackService::class.java,
+            ),
+        )
         val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
         // Sample seeding runs on a background executor; wait for it to land.
         val deadline = System.currentTimeMillis() + 15_000
