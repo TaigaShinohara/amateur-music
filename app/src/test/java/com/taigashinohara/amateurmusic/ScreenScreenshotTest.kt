@@ -83,6 +83,8 @@ class ScreenScreenshotTest {
         assertTrue("sample song listed", texts.any { it.contains("雨の日のテーマ") })
         assertTrue("filter chips", texts.any { it == "★だけ" })
         assertTrue("settings gear (R2-02)", texts.any { it == "⚙" })
+        val mini = activity.window.decorView.findViewWithTag<View>("miniplayer")
+        assertTrue("mini player visible on shelf (v0.4.0)", mini != null && mini.visibility == View.VISIBLE)
         shot(activity, "shelf")
     }
 
@@ -108,6 +110,8 @@ class ScreenScreenshotTest {
         assertTrue("sleep timer", texts.any { it.contains("スリープタイマー") })
         assertTrue("song text edit (R2-03)", texts.any { it == "歌詞・プロンプトを編集" })
         assertTrue("unbundle link (R2-01)", texts.any { it.contains("入れるへ戻す") })
+        val mini = activity.window.decorView.findViewWithTag<View>("miniplayer")
+        assertTrue("mini player hidden on now screen (v0.4.0)", mini != null && mini.visibility == View.GONE)
         shot(activity, "now")
     }
 
