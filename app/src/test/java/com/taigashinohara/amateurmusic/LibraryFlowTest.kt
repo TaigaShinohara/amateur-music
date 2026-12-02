@@ -125,6 +125,68 @@ class LibraryFlowTest {
     }
 
     @Test
+    fun unbundleVersionReturnsToInboxAndCanRebundle() {
+        library.importScanned(
+            listOf(
+                ScannedFile("uri://a1", "Ame no Theme.mp3", null, 60_000, 1_000),
+                ScannedFile("uri://a2", "Ame no Theme v2.mp3", null, 62_000, 2_000),
+            )
+        )
+        var snap = library.snapshot()
+        val ame = snap.songs.first()
+        assertEquals(2, ame.versions.size)
+        val v2 = ame.versions.first { it.label == "v2" }
+
+        // Mis-bundle fix (R2-01): take v2 off the song; it lands in 入れる.
+        assertTrue(library.unbundleVersion(v2.id))
+        snap = library.snapshot()
+        assertEquals(listOf("v1"), snap.song(ame.song.id)!!.versions.map { it.label })
+        assertEquals(1, snap.pending.size)
+        assertEquals("uri://a2", snap.pending[0].uri)
+        assertEquals("Ame no Theme v2.mp3", snap.pending[0].fileName)
+
+        // And it can be bundled right back from the inbox.
+        library.resolvePending(snap.pending[0].id, ame.song.id)
+        snap = library.snapshot()
+        assertTrue(snap.pending.isEmpty())
+        assertEquals(2, snap.song(ame.song.id)!!.versions.size)
+    }
+
+    @Test
+    fun unbundlingLastVersionRemovesSongAndClearsResume() {
+        library.importScanned(
+            listOf(ScannedFile("uri://a1", "Ame no Theme.mp3", null, 60_000, 1_000))
+        )
+        var snap = library.snapshot()
+        val song = snap.songs.first()
+        val only = song.versions.first()
+        library.saveResume(song.song.id, only.id, 9_000)
+
+        assertFalse(library.unbundleVersion("ver-does-not-exist"))
+        assertTrue(library.unbundleVersion(only.id))
+        snap = library.snapshot()
+        assertTrue(snap.songs.isEmpty())
+        assertEquals(1, snap.pending.size)
+        assertEquals(null, snap.resume)
+    }
+
+    @Test
+    fun setSongTextOnShelvedSongSticks() {
+        // R2-03: a song already on the shelf can gain lyrics/prompt and
+        // generation info after the fact.
+        library.importScanned(
+            listOf(ScannedFile("uri://a1", "Ame no Theme.mp3", null, 60_000, 1_000))
+        )
+        val id = library.snapshot().songs.first().song.id
+        library.setSongText(id, "あと付け歌詞", "あと付けプロンプト", "Suno", "v4")
+        val song = library.snapshot().song(id)!!.song
+        assertEquals("あと付け歌詞", song.lyrics)
+        assertEquals("あと付けプロンプト", song.prompt)
+        assertEquals("Suno", song.service)
+        assertEquals("v4", song.model)
+    }
+
+    @Test
     fun starAndResumeRoundTrip() {
         library.importScanned(
             listOf(ScannedFile("uri://a1", "Ame no Theme.mp3", null, 60_000, 1_000))

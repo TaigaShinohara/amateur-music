@@ -82,6 +82,7 @@ class ScreenScreenshotTest {
         assertTrue("resume card", texts.any { it == "続きから" || it == "続き" })
         assertTrue("sample song listed", texts.any { it.contains("雨の日のテーマ") })
         assertTrue("filter chips", texts.any { it == "★だけ" })
+        assertTrue("settings gear (R2-02)", texts.any { it == "⚙" })
         shot(activity, "shelf")
     }
 
@@ -105,6 +106,8 @@ class ScreenScreenshotTest {
         assertTrue("lyrics tab", texts.any { it == "歌詞" })
         assertTrue("prompt tab", texts.any { it == "プロンプト・生成情報" })
         assertTrue("sleep timer", texts.any { it.contains("スリープタイマー") })
+        assertTrue("song text edit (R2-03)", texts.any { it == "歌詞・プロンプトを編集" })
+        assertTrue("unbundle link (R2-01)", texts.any { it.contains("入れるへ戻す") })
         shot(activity, "now")
     }
 
