@@ -136,6 +136,37 @@ class Library(private val dao: LibraryDao) {
         dao.deletePending(pendingId)
     }
 
+    /** Undo a bundle decision (R2-01): take one version off its song and park
+     *  it back in 入れる as a pending item, so the user can re-bundle it onto
+     *  another song or make it a new song — the CONCEPT_v2 promise
+     *  「誤束ねは『入れる』で外せる」. If it was the song's last version, the
+     *  now-empty song is removed too. A resume point aimed at the removed
+     *  version (or at a removed song) is cleared. Returns false when the
+     *  version does not exist. */
+    fun unbundleVersion(versionId: String): Boolean {
+        val snap = snapshot()
+        val version = snap.version(versionId) ?: return false
+        val owner = snap.song(version.songId) ?: return false
+        dao.deleteVersion(versionId)
+        if (owner.versions.size <= 1) {
+            dao.deleteSong(owner.song.id)
+        }
+        val resume = snap.resume
+        if (resume != null && (resume.versionId == versionId || resume.songId == owner.song.id && owner.versions.size <= 1)) {
+            dao.clearResume()
+        }
+        dao.upsertPending(
+            PendingItem(
+                id = "pen-" + UUID.randomUUID().toString(),
+                uri = version.uri,
+                fileName = version.fileName,
+                durationMs = version.durationMs,
+                dateMs = owner.song.createdAtMs,
+            ).toEntity()
+        )
+        return true
+    }
+
     fun setPendingText(pendingId: String, lyrics: String, prompt: String) {
         val item = dao.pending().firstOrNull { it.id == pendingId } ?: return
         dao.updatePending(item.copy(lyrics = lyrics, prompt = prompt))

@@ -67,6 +67,9 @@ interface LibraryDao {
     fun updateSong(song: SongEntity)
     fun updatePending(item: PendingEntity)
     fun deletePending(id: String)
+    fun deleteVersion(id: String)
+    fun deleteSong(id: String)
+    fun clearResume()
     fun songCount(): Int
 }
 
@@ -136,6 +139,24 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
     @Synchronized
     override fun deletePending(id: String) {
         pending.removeAll { it.id == id }
+        persist()
+    }
+
+    @Synchronized
+    override fun deleteVersion(id: String) {
+        versions.removeAll { it.id == id }
+        persist()
+    }
+
+    @Synchronized
+    override fun deleteSong(id: String) {
+        songs.removeAll { it.id == id }
+        persist()
+    }
+
+    @Synchronized
+    override fun clearResume() {
+        resume = null
         persist()
     }
 
