@@ -18,6 +18,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import com.taigashinohara.amateurmusic.data.LibrarySnapshot
 import com.taigashinohara.amateurmusic.data.PendingItem
+import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongVersion
 import com.taigashinohara.amateurmusic.data.SongWithVersions
 import java.text.SimpleDateFormat
@@ -35,6 +36,9 @@ interface ScreenCallbacks {
     fun onSleepTimerTap()
     fun onPermissionAllow()
     fun onPermissionLater()
+    fun onPermissionSettings()
+    fun onUnbundleVersion(version: SongVersion)
+    fun onEditSongText(song: Song)
     fun onPastePending(item: PendingItem)
     fun onResolvePending(item: PendingItem, targetSongId: String?)
 }
@@ -191,6 +195,7 @@ object Screens {
         snap: LibrarySnapshot,
         filter: ShelfFilter,
         permissionAsked: Boolean,
+        hasPermission: Boolean,
         onFilter: (ShelfFilter) -> Unit,
         cb: ScreenCallbacks,
     ): View {
@@ -199,9 +204,24 @@ object Screens {
             setBackgroundColor(Ui.BG)
             setPadding(Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 20), Ui.dp(c, 96))
         }
-        // Large title, Apple Music "Library" style.
-        col.addView(Ui.text(c, "アマチュアミュージック", 30f, Ui.TEXT, bold = true))
-        col.addView(Ui.text(c, "自分の生成曲の棚", 15f, Ui.MUTED))
+        // Large title, Apple Music "Library" style, with the settings gear
+        // MOCK_v1 promised (取り込み置き場の許可だけ) at the top right.
+        val titleRow = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titles = Ui.column(c).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titles.addView(Ui.text(c, "アマチュアミュージック", 30f, Ui.TEXT, bold = true))
+        titles.addView(Ui.text(c, "自分の生成曲の棚", 15f, Ui.MUTED))
+        titleRow.addView(titles)
+        titleRow.addView(Ui.text(c, "⚙", 24f, Ui.MUTED).apply {
+            gravity = Gravity.CENTER
+            setPadding(Ui.dp(c, 10), Ui.dp(c, 10), Ui.dp(c, 4), Ui.dp(c, 10))
+            setOnClickListener { cb.onPermissionSettings() }
+        })
+        col.addView(titleRow)
 
         if (!permissionAsked) {
             val card = Ui.column(c).apply {
@@ -218,6 +238,24 @@ object Screens {
             row.addView(Ui.secondaryButton(c, "あとで") { cb.onPermissionLater() })
             card.addView(row)
             col.addView(card, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = Ui.dp(c, 18) })
+        }
+
+        if (permissionAsked && !hasPermission) {
+            // R2-02: 「あとで」/拒否のあとも入口を閉じない。小さな再許可の行を
+            // 棚に残し続ける（カード文言「あとからでもできます」を実態に合わせる）。
+            val row = LinearLayout(c).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = Ui.card(c, 20, Ui.SURFACE)
+                setPadding(Ui.dp(c, 18), Ui.dp(c, 12), Ui.dp(c, 18), Ui.dp(c, 12))
+            }
+            row.addView(Ui.text(c, "取り込みは止まっています", 15f, Ui.TEXT, bold = true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            row.addView(Ui.primaryButton(c, "許可する") { cb.onPermissionAllow() })
+            col.addView(row, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = Ui.dp(c, 18) })
         }
@@ -388,6 +426,12 @@ object Screens {
             vrow.addView(Ui.chip(c, v.label, v.id == current.id) { cb.onSelectVersion(v.id) })
         }
         col.addView(vrow)
+        // R2-01: 誤束ねを直す導線。今聞いているバージョンを棚から外し、
+        // 「入れる」へ戻す（そこで束ね直し／新しい曲にできる）。
+        col.addView(Ui.text(c, "このバージョンを外す（入れるへ戻す）", 13f, Ui.ACCENT).apply {
+            setPadding(0, Ui.dp(c, 10), 0, 0)
+            setOnClickListener { cb.onUnbundleVersion(current) }
+        })
 
         // Thin seek bar, tinted like Apple Music's scrubber.
         val seek = SeekBar(c).apply {
@@ -454,7 +498,7 @@ object Screens {
         tabs.addView(segment("プロンプト・生成情報", !showLyrics) { onToggleInfoTab(false) })
         col.addView(tabs)
         val body = if (showLyrics) {
-            song.lyrics.ifEmpty { "歌詞はまだ付いていません。「入れる」で貼れます。" }
+            song.lyrics.ifEmpty { "歌詞はまだ付いていません。下の「歌詞・プロンプトを編集」から貼れます。" }
         } else {
             buildString {
                 append("プロンプト：").append(song.prompt.ifEmpty { "—" }).append("\n")
@@ -464,6 +508,15 @@ object Screens {
             }
         }
         col.addView(Ui.text(c, body, 15f, Ui.TEXT))
+
+        // R2-03: 棚の曲にも歌詞・プロンプト（サービス／モデル）を後から
+        // 付け直せる導線。setSongText を UI から呼べるようにする。
+        val editRow = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, Ui.dp(c, 14), 0, 0)
+        }
+        editRow.addView(Ui.secondaryButton(c, "歌詞・プロンプトを編集") { cb.onEditSongText(song) })
+        col.addView(editRow)
 
         col.addView(Ui.text(c, sleepLabel, 15f, Ui.ACCENT, bold = true).apply {
             gravity = Gravity.CENTER

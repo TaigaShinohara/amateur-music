@@ -36,6 +36,8 @@ import com.taigashinohara.amateurmusic.data.LibrarySnapshot
 import com.taigashinohara.amateurmusic.data.MediaStoreScanner
 import com.taigashinohara.amateurmusic.data.PendingItem
 import com.taigashinohara.amateurmusic.data.SampleData
+import com.taigashinohara.amateurmusic.data.Song
+import com.taigashinohara.amateurmusic.data.SongVersion
 import com.taigashinohara.amateurmusic.playback.PlaybackService
 import com.taigashinohara.amateurmusic.playback.SleepTimer
 import com.taigashinohara.amateurmusic.ui.ScreenCallbacks
@@ -184,6 +186,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             0 -> Screens.shelf(
                 this, snap, filter,
                 permissionAsked = prefs().getBoolean("permissionAsked", false),
+                hasPermission = hasAudioPermission(),
                 onFilter = { filter = it; render() },
                 cb = this,
             )
@@ -229,14 +232,15 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
     }
 
-    private fun hasAudioPermission(): Boolean {
-        val perm = if (Build.VERSION.SDK_INT >= 33) {
+    private fun audioPermission(): String =
+        if (Build.VERSION.SDK_INT >= 33) {
             Manifest.permission.READ_MEDIA_AUDIO
         } else {
             Manifest.permission.READ_EXTERNAL_STORAGE
         }
-        return ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
-    }
+
+    private fun hasAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, audioPermission()) == PackageManager.PERMISSION_GRANTED
 
     // ---------- playback ----------
 
@@ -427,17 +431,114 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     // ---------- permission / onboarding ----------
 
     override fun onPermissionAllow() {
-        val perm = if (Build.VERSION.SDK_INT >= 33) {
-            Manifest.permission.READ_MEDIA_AUDIO
-        } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
-        }
-        permissionLauncher.launch(perm)
+        permissionLauncher.launch(audioPermission())
     }
 
     override fun onPermissionLater() {
         prefs().edit().putBoolean("permissionAsked", true).apply()
         render()
+    }
+
+    /** Gear on the shelf (MOCK_v1: 取り込み置き場の許可だけ). R2-02: even
+     *  after 「あとで」 or a denial, the permission flow stays reachable from
+     *  inside the app — re-request while the system still allows it, and
+     *  deep-link to the system settings once it no longer does. */
+    override fun onPermissionSettings() {
+        if (hasAudioPermission()) {
+            AlertDialog.Builder(this)
+                .setTitle("取り込みの設定")
+                .setMessage("ダウンロードした曲の取り込みは有効です。新しい曲は自動で棚に入ります。")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        val asked = prefs().getBoolean("permissionAsked", false)
+        if (!asked || shouldShowRequestPermissionRationale(audioPermission())) {
+            onPermissionAllow()
+        } else {
+            AlertDialog.Builder(this)
+                .setTitle("取り込みの設定")
+                .setMessage("取り込みの許可は端末の設定から有効にできます。「設定を開く」からアプリの許可を開いてください。")
+                .setPositiveButton("設定を開く") { _, _ ->
+                    try {
+                        startActivity(
+                            android.content.Intent(
+                                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                android.net.Uri.parse("package:$packageName"),
+                            )
+                        )
+                    } catch (_: Exception) {
+                        // Settings deep link unavailable; the shelf row remains.
+                    }
+                }
+                .setNegativeButton("やめる", null)
+                .show()
+        }
+    }
+
+    // ---------- unbundle / song text (R2-01 / R2-03) ----------
+
+    override fun onUnbundleVersion(version: SongVersion) {
+        AlertDialog.Builder(this)
+            .setTitle("このバージョンを外しますか")
+            .setMessage("「${version.fileName}」を棚から外して「入れる」に戻します。そこで束ね直したり、新しい曲にできます。")
+            .setPositiveButton("外す") { _, _ ->
+                if (currentVersionId == version.id) {
+                    try {
+                        controller?.stop()
+                        controller?.clearMediaItems()
+                    } catch (_: Exception) {
+                        // No live session (e.g. JVM tests): nothing to stop.
+                    }
+                    currentVersionId = null
+                }
+                io.execute {
+                    library.unbundleVersion(version.id)
+                    mainHandler.post {
+                        tab = 2 // Show where it landed: 入れる.
+                        refresh()
+                    }
+                }
+            }
+            .setNegativeButton("やめる", null)
+            .show()
+    }
+
+    override fun onEditSongText(song: Song) {
+        fun field(hint: String, value: String, lines: Int) = EditText(this).apply {
+            this.hint = hint
+            setText(value)
+            minLines = lines
+        }
+        val lyrics = field("歌詞", song.lyrics, 3)
+        val prompt = field("プロンプト", song.prompt, 2)
+        val service = field("サービス（例：Suno）", song.service, 1)
+        val model = field("モデル（例：v4）", song.model, 1)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(Ui.dp(this@MainActivity, 16), 0, Ui.dp(this@MainActivity, 16), 0)
+            addView(lyrics)
+            addView(prompt)
+            addView(service)
+            addView(model)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("歌詞・プロンプトを編集")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                io.execute {
+                    library.setSongText(
+                        song.id,
+                        lyrics.text.toString(),
+                        prompt.text.toString(),
+                        service.text.toString(),
+                        model.text.toString(),
+                    )
+                    mainHandler.post { refresh() }
+                }
+            }
+            .setNegativeButton("やめる", null)
+            .show()
     }
 
     // ---------- inbox ----------
