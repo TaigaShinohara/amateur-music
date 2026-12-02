@@ -28,6 +28,17 @@ object PlaybackRules {
     }
 
     /**
+     * A play request counts as stalled when, a few seconds after it was
+     * issued, the player is neither playing nor on its way (buffering)
+     * even though it was asked to play (playWhenReady). The classic
+     * silent case is an audio-focus denial: play() is accepted, nothing
+     * ever sounds, and no error is delivered. A deliberate user pause
+     * clears playWhenReady, so a pause never trips this.
+     */
+    fun startStalled(isPlaying: Boolean, isBuffering: Boolean, playWhenReady: Boolean): Boolean =
+        !isPlaying && !isBuffering && playWhenReady
+
+    /**
      * Position to carry into another version of the same song: never at or
      * past the new version's end. [newDurationMs] <= 0 means "unknown" —
      * the position is kept as-is.
