@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -40,6 +41,7 @@ import com.taigashinohara.amateurmusic.data.PendingItem
 import com.taigashinohara.amateurmusic.data.SampleData
 import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongVersion
+import com.taigashinohara.amateurmusic.playback.PlaybackGate
 import com.taigashinohara.amateurmusic.playback.PlaybackRules
 import com.taigashinohara.amateurmusic.playback.PlaybackService
 import com.taigashinohara.amateurmusic.playback.SleepTimer
@@ -47,6 +49,7 @@ import com.taigashinohara.amateurmusic.ui.ScreenCallbacks
 import com.taigashinohara.amateurmusic.ui.Screens
 import com.taigashinohara.amateurmusic.ui.ShelfFilter
 import com.taigashinohara.amateurmusic.ui.Ui
+import java.io.File
 import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity(), ScreenCallbacks {
@@ -65,9 +68,21 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
-    private var connecting = false
+    // v0.6.0: every play request goes through this gate — it owns the
+    // connection state, queues requests while connecting, retries once,
+    // and turns a dead connection into an on-screen error instead of the
+    // silent no-op that shipped in v0.5.0 (see PlaybackGate).
+    private val gate = PlaybackGate()
+    private var connectSeq = 0
+    private var lastPlayRequestSongId: String? = null
     private var pollingStarted = false
     private var destroyed = false
+
+    // System-bar insets, captured by the window-insets listener and used
+    // to keep every bar (tab bar / mini player / content) clear of the
+    // status bar and the gesture area.
+    private var topInset = 0
+    private var bottomInset = 0
 
     private lateinit var contentFrame: FrameLayout
     private lateinit var tabBar: FrameLayout
@@ -122,10 +137,25 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         tabBar = buildTabBar()
         root.addView(tabBar)
         setContentView(root)
-        // Edge-to-edge: keep content clear of the status bar.
+        // Edge-to-edge: keep content clear of the status bar, and the bars
+        // clear of the gesture area. In the v0.5.0 field screenshot the tab
+        // labels sat inside the gesture inset and were clipped by the home
+        // indicator — the tab bar now grows by the bottom inset and lifts
+        // its labels, the mini player floats above that, and the content
+        // area ends above both (see applyContentPadding).
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            contentFrame.setPadding(0, bars.top, 0, contentFrame.paddingBottom)
+            topInset = bars.top
+            bottomInset = bars.bottom
+            tabBar.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, TAB_BAR_DP) + bottomInset,
+            ).apply { gravity = Gravity.BOTTOM }
+            (tabBar.getChildAt(1) as? View)?.setPadding(0, 0, 0, bottomInset)
+            (miniPlayer.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                lp.bottomMargin = Ui.dp(this, TAB_BAR_DP + MINI_GAP_DP) + bottomInset
+                miniPlayer.layoutParams = lp
+            }
+            applyContentPadding()
             insets
         }
 
@@ -133,7 +163,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             SampleData.seedIfEmpty(this, library)
             mainHandler.post { refresh() }
         }
-        connectController()
+        applyGateActions(gate.ensureConnected())
         try {
             contentResolver.registerContentObserver(MediaStoreScanner.audioCollection, true, mediaObserver)
         } catch (_: Exception) {
@@ -166,6 +196,19 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private fun prefs() = getSharedPreferences("amateur", Context.MODE_PRIVATE)
 
+    /**
+     * The content area always ends above the tab bar — and above the mini
+     * player while it is shown — so no screen's content can ever slide
+     * underneath a bar (the v0.5.0 field screenshot had the Now screen's
+     * edit button and unbundle link disappearing behind the tab bar).
+     * Per-screen bottom padding is now just breathing room.
+     */
+    private fun applyContentPadding() {
+        val bottom = Ui.dp(this, TAB_BAR_DP) + bottomInset +
+            if (miniVisible) Ui.dp(this, MINI_HEIGHT_DP + MINI_GAP_DP) else 0
+        contentFrame.setPadding(0, topInset, 0, bottom)
+    }
+
     /** Dialog buttons in the app palette: red confirm, gray cancel.
      *  DR-02: the confirm label uses the deeper text-red for contrast. */
     private fun android.app.AlertDialog.styleDialogButtons() {
@@ -183,7 +226,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         val container = FrameLayout(this).apply {
             setBackgroundColor(Ui.TAB_BAR_BG)
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 62),
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, TAB_BAR_DP),
             ).apply { gravity = Gravity.BOTTOM }
         }
         val hairline = View(this).apply {
@@ -248,12 +291,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 8),
             )
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 58),
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, MINI_HEIGHT_DP),
             ).apply {
                 gravity = Gravity.BOTTOM
                 leftMargin = Ui.dp(this@MainActivity, 10)
                 rightMargin = Ui.dp(this@MainActivity, 10)
-                bottomMargin = Ui.dp(this@MainActivity, 70) // 62 tab bar + 8 gap
+                // Tab bar + gap (+ the gesture inset, added by the
+                // window-insets listener when it arrives).
+                bottomMargin = Ui.dp(this@MainActivity, TAB_BAR_DP + MINI_GAP_DP)
             }
             tag = "miniplayer"
             visibility = View.GONE
@@ -267,10 +312,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         val song = version?.let { snap.song(it.songId) }?.song
         miniVisible = tab != 1 && song != null
         miniPlayer.visibility = if (miniVisible) View.VISIBLE else View.GONE
-        contentFrame.setPadding(
-            0, contentFrame.paddingTop, 0,
-            if (miniVisible) Ui.dp(this, 68) else 0,
-        )
+        applyContentPadding()
         miniPlayView = null
         if (song == null) return
         miniPlayer.removeAllViews()
@@ -321,7 +363,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 this, snap,
                 currentVersionId = currentVersionId,
                 isPlaying = controller?.isPlaying == true,
-                positionMs = controller?.currentPosition ?: (snap.resume?.positionMs ?: 0L),
+                // v0.6.0: the resume position is only shown when it belongs
+                // to the version on screen. Before, any song's Now screen
+                // inherited the resume song's position (the field screenshot
+                // showed the sample song's 0:05 against a 3:53 song), which
+                // made a never-started player look "loaded at 0:05".
+                positionMs = controller?.currentPosition
+                    ?: (snap.resume?.takeIf { it.versionId == currentVersionId }?.positionMs ?: 0L),
                 showLyrics = showLyrics,
                 sleepLabel = SleepTimer.label(sleepMinutes),
                 onToggleInfoTab = { showLyrics = it; render() },
@@ -379,62 +427,229 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     // ---------- playback ----------
 
-    private fun connectController() {
-        if (connecting || controller != null) return
-        connecting = true
-        try {
-            connectControllerInner()
-        } catch (_: Exception) {
-            // No session service available (e.g. JVM tests): UI still works.
-            controller = null
-            connecting = false
+    /**
+     * Interprets the gate's decisions. This is the ONLY place connections
+     * are started, plays are executed, and connection errors are shown —
+     * one path, so a request cannot fall between two half-paths again.
+     */
+    private fun applyGateActions(actions: List<PlaybackGate.Action>) {
+        for (action in actions) {
+            when (action) {
+                PlaybackGate.Action.Connect -> startConnectAttempt()
+                is PlaybackGate.Action.Execute -> executePlaySong(action.songId)
+                PlaybackGate.Action.ShowConnectError -> Toast.makeText(
+                    this,
+                    "再生の準備ができませんでした。もう一度お試しください",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
         }
     }
 
-    private fun connectControllerInner() {
-        val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
-        controllerFuture = MediaController.Builder(this, token).buildAsync()
-        controllerFuture?.addListener({
-            connecting = false
-            controller = try {
-                controllerFuture?.get()
-            } catch (_: Exception) {
-                null
+    /**
+     * Fires when a connection attempt produces neither success nor failure
+     * within [CONNECT_TIMEOUT_MS]: the stuck future is released (it can
+     * never block retries again) and the gate decides — retry, or tell
+     * the user.
+     */
+    private val connectTimeoutRunnable = Runnable {
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
+        if (!destroyed) applyGateActions(gate.onConnectTimeout())
+    }
+
+    private fun startConnectAttempt() {
+        val attempt = ++connectSeq
+        try {
+            val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
+            val future = MediaController.Builder(this, token).buildAsync()
+            controllerFuture = future
+            future.addListener({
+                if (attempt != connectSeq || destroyed) return@addListener
+                mainHandler.removeCallbacks(connectTimeoutRunnable)
+                controller = try {
+                    future.get()
+                } catch (_: Exception) {
+                    null
+                }
+                val c = controller
+                if (c == null) {
+                    applyGateActions(gate.onConnectFailed())
+                    return@addListener
+                }
+                c.addListener(playerListener)
+                startPositionPolling()
+                // A play request queued while connecting runs NOW — this
+                // is the step whose absence made taps evaporate in v0.5.0.
+                applyGateActions(gate.onConnected())
+                render()
+            }, MoreExecutors.directExecutor())
+            mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
+        } catch (_: Exception) {
+            // No session service available (e.g. JVM tests): a pending play
+            // request still ends in a visible error, not silence.
+            applyGateActions(gate.onConnectFailed())
+        }
+    }
+
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (tab == 1) render()
+            if (!isPlaying) saveResumeNow()
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            mediaItem?.mediaId?.let { currentVersionId = it }
+            updateWidgetTitle()
+            render()
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            // Playback audit PB-01: a dead file (deleted/moved after
+            // import) or an undecodable format used to fail silently
+            // — the player just stopped, the UI kept showing the
+            // song, and pressing play did nothing. Surface it, and
+            // move on to the next queued song when there is one.
+            Toast.makeText(
+                this@MainActivity,
+                "このファイルは再生できませんでした",
+                Toast.LENGTH_LONG,
+            ).show()
+            val c = controller ?: return
+            if (c.hasNextMediaItem()) {
+                c.seekToNextMediaItem()
+                c.prepare()
+                c.play()
             }
-            controller?.addListener(object : Player.Listener {
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    if (tab == 1) render()
-                    if (!isPlaying) saveResumeNow()
-                }
+        }
+    }
 
-                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                    mediaItem?.mediaId?.let { currentVersionId = it }
-                    updateWidgetTitle()
-                    if (tab == 1) render()
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    // Playback audit PB-01: a dead file (deleted/moved after
-                    // import) or an undecodable format used to fail silently
-                    // — the player just stopped, the UI kept showing the
-                    // song, and pressing play did nothing. Surface it, and
-                    // move on to the next queued song when there is one.
+    /**
+     * The one entry point for "play this song" (shelf rows, the resume
+     * card, the mini player and the Now play button all land here).
+     *
+     * The choice is reflected on screen immediately (the mini player
+     * shows the tapped song even while the connection is still being
+     * established), the file's existence is checked before anything is
+     * queued, and the gate then guarantees the request either reaches
+     * play() or ends in a visible error.
+     */
+    private fun requestPlaySong(songId: String) {
+        val snap = snapshot ?: return
+        chosenVersion(snap, songId)?.let { currentVersionId = it.id }
+        render()
+        lastPlayRequestSongId = songId
+        // Preflight on the io thread: a file deleted/moved after import
+        // used to fail inside the player with nothing on screen. Check
+        // the chosen version's URI is openable first, and say so when not.
+        io.execute {
+            val version = snapshot?.let { chosenVersion(it, songId) }
+            val playable = version != null && isUriPlayable(version.uri)
+            mainHandler.post {
+                // A newer tap supersedes this request.
+                if (destroyed || lastPlayRequestSongId != songId) return@post
+                if (!playable) {
                     Toast.makeText(
                         this@MainActivity,
-                        "このファイルは再生できませんでした",
+                        "ファイルが見つかりませんでした（削除・移動された可能性があります）",
                         Toast.LENGTH_LONG,
                     ).show()
-                    val c = controller ?: return
-                    if (c.hasNextMediaItem()) {
-                        c.seekToNextMediaItem()
-                        c.prepare()
-                        c.play()
-                    }
+                    return@post
                 }
-            })
-            startPositionPolling()
-            render()
-        }, MoreExecutors.directExecutor())
+                applyGateActions(gate.requestPlay(songId))
+            }
+        }
+    }
+
+    /** True when [uriStr] can actually be opened for reading right now. */
+    private fun isUriPlayable(uriStr: String): Boolean {
+        return try {
+            val uri = Uri.parse(uriStr)
+            when (uri.scheme) {
+                "content" -> contentResolver.openInputStream(uri)?.use { true } ?: false
+                "file" -> uri.path?.let { File(it).exists() } ?: false
+                else -> true // Unknown scheme: let the player try; its error path reports.
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** The version a play of [songId] starts with: the resume version for
+     *  the resume song, the latest version otherwise. */
+    private fun chosenVersion(snap: LibrarySnapshot, songId: String): SongVersion? {
+        val swv = snap.song(songId) ?: return null
+        return when {
+            snap.resume?.songId == songId ->
+                swv.versions.firstOrNull { it.id == snap.resume.versionId }
+                    ?: swv.versions.lastOrNull()
+            else -> swv.versions.lastOrNull()
+        }
+    }
+
+    /** Executes a play the gate has cleared. Controller is expected to be
+     *  ready; if it was lost anyway, the request re-enters the funnel
+     *  instead of being dropped. */
+    private fun executePlaySong(songId: String) {
+        val snap = snapshot ?: return
+        val c = controller ?: run {
+            applyGateActions(gate.requestPlay(songId))
+            return
+        }
+        // Playlist = shelf order, one current version per song, so the lock
+        // screen "next" walks the shelf (FLOW_v1). Items and the start
+        // index are built in a single pass so they can never drift apart
+        // (the old code counted the index over all songs but the items
+        // over only the ones that built successfully).
+        val items = mutableListOf<MediaItem>()
+        var startIndex = -1
+        var startPos = 0L
+        for (swv in snap.songs) {
+            val chosen = chosenVersion(snap, swv.song.id) ?: continue
+            val item = mediaItem(chosen.id) ?: continue
+            if (swv.song.id == songId) {
+                startIndex = items.size
+                currentVersionId = chosen.id
+                if (snap.resume?.songId == songId) startPos = snap.resume.positionMs
+            }
+            items.add(item)
+        }
+        if (items.isEmpty() || startIndex < 0) return
+        c.setMediaItems(items, startIndex, startPos)
+        c.prepare()
+        c.play()
+        io.execute { library.setHeard(songId) }
+        updateWidgetTitle(songId)
+        render()
+        armStartWatchdog()
+    }
+
+    /**
+     * After a play is issued, check once that sound is actually on its
+     * way. The silent case this catches: play() is accepted but playback
+     * never begins (e.g. audio focus held by another app) — no error is
+     * delivered, the position just never moves. A deliberate pause clears
+     * playWhenReady, so it never trips this (PlaybackRules.startStalled).
+     */
+    private fun armStartWatchdog() {
+        mainHandler.postDelayed(object : Runnable {
+            override fun run() {
+                if (destroyed) return
+                val c = controller ?: return
+                if (PlaybackRules.startStalled(
+                        isPlaying = c.isPlaying,
+                        isBuffering = c.playbackState == Player.STATE_BUFFERING,
+                        playWhenReady = c.playWhenReady,
+                    )
+                ) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "再生が始まりませんでした（他のアプリが音声を使用中の可能性があります）",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }, START_WATCHDOG_MS)
     }
 
     private fun startPositionPolling() {
@@ -517,35 +732,12 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onPlaySong(songId: String) {
-        val snap = snapshot ?: return
-        // Playlist = shelf order, one current version per song, so the lock
-        // screen "next" walks the shelf (FLOW_v1).
-        val items = mutableListOf<MediaItem>()
-        var startIndex = 0
-        var startPos = 0L
-        snap.songs.forEachIndexed { index, swv ->
-            val chosen = when {
-                snap.resume?.songId == swv.song.id ->
-                    swv.versions.firstOrNull { it.id == snap.resume.versionId } ?: swv.versions.last()
-                else -> swv.versions.last()
-            }
-            if (swv.song.id == songId) {
-                startIndex = index
-                currentVersionId = chosen.id
-                if (snap.resume?.songId == songId) startPos = snap.resume.positionMs
-            }
-            mediaItem(chosen.id)?.let { items.add(it) }
-        }
-        val c = controller
-        if (c != null && items.isNotEmpty()) {
-            c.setMediaItems(items, startIndex, startPos)
-            c.prepare()
-            c.play()
-        }
-        io.execute { library.setHeard(songId) }
-        updateWidgetTitle(songId)
-        tab = 1
-        refresh()
+        // v0.6.0 experience change, Apple Music style: play in place. The
+        // tapped song starts where the user is (shelf / inbox) and the
+        // mini player appears with it; tapping the mini player opens Now.
+        // Before, the tap also jumped to the Now tab — and, with no live
+        // controller, silently did nothing at all.
+        requestPlaySong(songId)
     }
 
     override fun onOpenNow() {
@@ -555,32 +747,37 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onTogglePlayPause() {
         val c = controller
-        if (c == null) {
-            // Playback audit PB-08: if the session connection failed once,
-            // every later play tap used to do nothing at all. Retry the
-            // connection instead of failing silently.
-            connectController()
-            return
-        }
-        if (c.mediaItemCount == 0) {
-            snapshot?.resume?.songId?.let { onPlaySong(it) }
-            return
-        }
-        if (c.isPlaying) {
-            c.pause()
-            saveResumeNow()
-        } else {
-            // Playback audit PB-03: play() alone does not restart a player
-            // that ran to the end (STATE_ENDED) or stopped on an error
-            // (STATE_IDLE) — the button looked dead. Rewind / re-prepare
-            // first, then play.
-            when (c.playbackState) {
-                Player.STATE_ENDED -> c.seekToDefaultPosition()
-                Player.STATE_IDLE -> c.prepare()
+        if (c != null && c.mediaItemCount > 0) {
+            if (c.isPlaying) {
+                c.pause()
+                saveResumeNow()
+            } else {
+                // Playback audit PB-03: play() alone does not restart a player
+                // that ran to the end (STATE_ENDED) or stopped on an error
+                // (STATE_IDLE) — the button looked dead. Rewind / re-prepare
+                // first, then play.
+                when (c.playbackState) {
+                    Player.STATE_ENDED -> c.seekToDefaultPosition()
+                    Player.STATE_IDLE -> c.prepare()
+                }
+                c.play()
+                armStartWatchdog()
             }
-            c.play()
+            render()
+            return
         }
-        render()
+        // Nothing is loaded in the player (or the controller is not up
+        // yet): start the song on screen through the funnel — the
+        // displayed song first, the resume song second. Before v0.6.0
+        // this path only knew the resume song (so the play button on
+        // another song's Now screen started the wrong song), and with no
+        // controller it did nothing at all (PB-08's reconnect dropped
+        // the request on the floor).
+        val snap = snapshot ?: return
+        val songId = currentVersionId?.let { snap.version(it)?.songId }
+            ?: snap.resume?.songId
+            ?: return
+        requestPlaySong(songId)
     }
 
     /** Transport buttons on いま: walk the existing shelf-order playlist —
@@ -837,5 +1034,21 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             .putString("nowSub", sub)
             .apply()
         PlayerWidgetProvider.refreshAll(this)
+    }
+
+    companion object {
+        // Bar geometry shared by the tab bar, the mini player and the
+        // content insets, so the three can never drift into overlap.
+        const val TAB_BAR_DP = 62
+        const val MINI_HEIGHT_DP = 58
+        const val MINI_GAP_DP = 8
+
+        /** A controller connection that has neither succeeded nor failed
+         *  within this window counts as stuck and is retried. */
+        const val CONNECT_TIMEOUT_MS = 4_000L
+
+        /** After issuing play, sound must be on its way within this
+         *  window or the user is told (PlaybackRules.startStalled). */
+        const val START_WATCHDOG_MS = 2_500L
     }
 }
