@@ -167,6 +167,40 @@ class Library(private val dao: LibraryDao) {
         return true
     }
 
+    /**
+     * Minimal audit F16: the bundled samples exist so the first run is
+     * not empty — once a real (non-sample) song has arrived, they retire
+     * from the shelf, the inbox and the resume point instead of sitting
+     * among the user's own songs forever and blurring the 見分け the app
+     * promises. Only rows carrying the sample id prefixes are touched.
+     * Returns true when anything was removed.
+     */
+    fun retireSamplesIfRealSongsExist(): Boolean {
+        if (dao.songs().none { !it.id.startsWith(SampleData.SAMPLE_SONG_PREFIX) }) {
+            return false
+        }
+        var changed = false
+        val snap = snapshot()
+        for (swv in snap.songs) {
+            if (!swv.song.id.startsWith(SampleData.SAMPLE_SONG_PREFIX)) continue
+            swv.versions.forEach { dao.deleteVersion(it.id) }
+            dao.deleteSong(swv.song.id)
+            changed = true
+        }
+        for (item in dao.pending()) {
+            if (item.id.startsWith(SampleData.SAMPLE_PENDING_PREFIX)) {
+                dao.deletePending(item.id)
+                changed = true
+            }
+        }
+        val resume = snap.resume
+        if (resume != null && resume.songId.startsWith(SampleData.SAMPLE_SONG_PREFIX)) {
+            dao.clearResume()
+            changed = true
+        }
+        return changed
+    }
+
     fun setPendingText(pendingId: String, lyrics: String, prompt: String) {
         val item = dao.pending().firstOrNull { it.id == pendingId } ?: return
         dao.updatePending(item.copy(lyrics = lyrics, prompt = prompt))

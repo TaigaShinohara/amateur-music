@@ -13,6 +13,11 @@ import kotlin.math.sin
  */
 object SampleData {
 
+    /** Id prefixes marking the bundled first-run samples, so the library
+     *  can retire exactly them (and nothing the user made) later. */
+    const val SAMPLE_SONG_PREFIX = "song-sample-"
+    const val SAMPLE_PENDING_PREFIX = "pen-sample-"
+
     fun seedIfEmpty(context: Context, library: Library) {
         if (!library.isEmpty()) return
         val dir = File(context.filesDir, "samples").apply { mkdirs() }
