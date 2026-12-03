@@ -1376,7 +1376,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onQueueMove(index: Int, delta: Int) {
         val p = activePlayer() ?: return
-        val edit = queue.move(index, delta)
+        val edit = queue.move(index, index + delta)
         if (edit is QueueState.Edit.Move) {
             p.moveMediaItem(edit.from, edit.to)
         }
