@@ -50,4 +50,20 @@ object PlaybackRules {
         }
         return positionMs
     }
+
+    /**
+     * Target of a ±seconds seek (baseline check #4, v0.9.0): the position
+     * shifted by [deltaMs], clamped into the track — never before 0 and
+     * never at/past the end (seeking onto the very end reads as "the
+     * player stopped", the same trap as [switchPosition]).
+     * [durationMs] <= 0 means "unknown" — only the lower clamp applies.
+     */
+    fun seekTarget(positionMs: Long, deltaMs: Long, durationMs: Long): Long {
+        val target = positionMs + deltaMs
+        if (target <= 0) return 0
+        if (durationMs > 0) {
+            return target.coerceAtMost((durationMs - END_MARGIN_MS).coerceAtLeast(0))
+        }
+        return target
+    }
 }

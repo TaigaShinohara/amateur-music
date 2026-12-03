@@ -55,6 +55,12 @@ data class ResumeEntity(
     val positionMs: Long,
 )
 
+data class HistoryEntity(
+    val songId: String,
+    val versionId: String,
+    val playedAtMs: Long,
+)
+
 interface LibraryDao {
     fun songs(): List<SongEntity>
     fun versions(): List<VersionEntity>
@@ -71,6 +77,24 @@ interface LibraryDao {
     fun deleteSong(id: String)
     fun clearResume()
     fun songCount(): Int
+
+    /** Play history, newest first (baseline check #23). */
+    fun history(): List<HistoryEntity>
+
+    /** Prepends one play; consecutive plays of the same song collapse
+     *  into the newest entry, and the list is capped at [HISTORY_CAP]. */
+    fun addHistory(entry: HistoryEntity)
+    fun clearHistoryForSong(songId: String)
+
+    /** URIs the user removed from the app (delete / discard, v0.9.0):
+     *  the importer must never bring them back. The real files are NOT
+     *  deleted — see Library.deleteSong for the reasoning. */
+    fun ignoredUris(): Set<String>
+    fun addIgnoredUri(uri: String)
+
+    companion object {
+        const val HISTORY_CAP = 50
+    }
 }
 
 /** Write-through JSON store. [file] == null keeps everything in memory. */
@@ -80,6 +104,8 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
     private val versions = mutableListOf<VersionEntity>()
     private val pending = mutableListOf<PendingEntity>()
     private var resume: ResumeEntity? = null
+    private val history = mutableListOf<HistoryEntity>()
+    private val ignored = mutableSetOf<String>()
 
     init {
         if (file != null && file.exists()) {
@@ -163,6 +189,36 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
     @Synchronized
     override fun songCount(): Int = songs.size
 
+    @Synchronized
+    override fun history(): List<HistoryEntity> = history.toList()
+
+    @Synchronized
+    override fun addHistory(entry: HistoryEntity) {
+        // Consecutive plays of the same song (skipping around inside one
+        // listening session) are one history entry, not five.
+        if (history.firstOrNull()?.songId == entry.songId) {
+            history.removeAt(0)
+        }
+        history.add(0, entry)
+        while (history.size > LibraryDao.HISTORY_CAP) {
+            history.removeAt(history.lastIndex)
+        }
+        persist()
+    }
+
+    @Synchronized
+    override fun clearHistoryForSong(songId: String) {
+        if (history.removeAll { it.songId == songId }) persist()
+    }
+
+    @Synchronized
+    override fun ignoredUris(): Set<String> = ignored.toSet()
+
+    @Synchronized
+    override fun addIgnoredUri(uri: String) {
+        if (ignored.add(uri)) persist()
+    }
+
     private fun persist() {
         val f = file ?: return
         try {
@@ -208,6 +264,16 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
                 .put("songId", it.songId).put("versionId", it.versionId)
                 .put("positionMs", it.positionMs))
         }
+        root.put("history", JSONArray().apply {
+            history.forEach {
+                put(JSONObject()
+                    .put("songId", it.songId).put("versionId", it.versionId)
+                    .put("playedAtMs", it.playedAtMs))
+            }
+        })
+        root.put("ignored", JSONArray().apply {
+            ignored.forEach { put(it) }
+        })
         return root
     }
 
@@ -248,6 +314,17 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
                 positionMs = it.getLong("positionMs"),
             )
         }
+        val ha = root.optJSONArray("history") ?: JSONArray()
+        for (i in 0 until ha.length()) {
+            val o = ha.getJSONObject(i)
+            history += HistoryEntity(
+                o.getString("songId"), o.getString("versionId"), o.getLong("playedAtMs"),
+            )
+        }
+        val ia = root.optJSONArray("ignored") ?: JSONArray()
+        for (i in 0 until ia.length()) {
+            ignored += ia.getString(i)
+        }
     }
 }
 
@@ -264,3 +341,4 @@ fun VersionEntity.toModel() = SongVersion(id, songId, label, uri, fileName, dura
 fun SongVersion.toEntity() = VersionEntity(id, songId, label, uri, fileName, durationMs, format)
 fun PendingEntity.toModel() = PendingItem(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt)
 fun PendingItem.toEntity() = PendingEntity(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt)
+fun HistoryEntity.toModel() = PlayHistoryEntry(songId, versionId, playedAtMs)

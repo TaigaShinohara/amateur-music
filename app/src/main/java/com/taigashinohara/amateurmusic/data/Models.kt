@@ -44,12 +44,21 @@ data class ResumePoint(
     val positionMs: Long,
 )
 
+/** One entry of the play history (baseline check #23): newest first in
+ *  the snapshot, capped in the store. */
+data class PlayHistoryEntry(
+    val songId: String,
+    val versionId: String,
+    val playedAtMs: Long,
+)
+
 data class SongWithVersions(val song: Song, val versions: List<SongVersion>)
 
 data class LibrarySnapshot(
     val songs: List<SongWithVersions>,
     val pending: List<PendingItem>,
     val resume: ResumePoint?,
+    val history: List<PlayHistoryEntry> = emptyList(),
 ) {
     fun song(id: String): SongWithVersions? = songs.firstOrNull { it.song.id == id }
     fun version(id: String): SongVersion? =

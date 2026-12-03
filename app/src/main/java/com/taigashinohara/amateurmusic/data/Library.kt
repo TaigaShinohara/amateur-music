@@ -17,7 +17,9 @@ class Library(private val dao: LibraryDao) {
             SongWithVersions(s.toModel(), (versions[s.id] ?: emptyList()).sortedBy { labelNumber(it.label) })
         }
         val resume = dao.resume()?.let { ResumePoint(it.songId, it.versionId, it.positionMs) }
-        return LibrarySnapshot(songs, dao.pending().map { it.toModel() }, resume)
+        val history = dao.history().map { it.toModel() }
+            .filter { h -> songs.any { it.song.id == h.songId } }
+        return LibrarySnapshot(songs, dao.pending().map { it.toModel() }, resume, history)
     }
 
     fun isEmpty(): Boolean = dao.songCount() == 0 && dao.pending().isEmpty()
@@ -26,8 +28,10 @@ class Library(private val dao: LibraryDao) {
      *  sent to a new song, or parked in 入れる when undecidable. */
     fun importScanned(files: List<ScannedFile>): ImportResult {
         val snap = snapshot()
+        // Ignored URIs (deleted / discarded by the user, v0.9.0) count as
+        // known: a removal the next scan silently undoes is not a removal.
         val knownUris = snap.songs.flatMap { it.versions.map { v -> v.uri } }.toSet() +
-            snap.pending.map { it.uri }.toSet()
+            snap.pending.map { it.uri }.toSet() + dao.ignoredUris()
         var newSongs = 0
         var newVersions = 0
         var newPending = 0
@@ -219,6 +223,62 @@ class Library(private val dao: LibraryDao) {
     fun setSongText(songId: String, lyrics: String, prompt: String, service: String, model: String) {
         val e = dao.songs().firstOrNull { it.id == songId } ?: return
         dao.updateSong(e.copy(lyrics = lyrics, prompt = prompt, service = service, model = model))
+    }
+
+    /**
+     * Rename a song (baseline check #24): the title was derived from the
+     * file name at import and could never be fixed in-app, which directly
+     * weakened the shelf's 見分け. Only the display title changes —
+     * [Song.baseKey] stays as-is, because the bundler matches future
+     * versions of this song by that key, not by the title.
+     */
+    fun renameSong(songId: String, newTitle: String) {
+        val title = newTitle.trim()
+        if (title.isEmpty()) return
+        val e = dao.songs().firstOrNull { it.id == songId } ?: return
+        if (e.title != title) dao.updateSong(e.copy(title = title))
+    }
+
+    /**
+     * The library's exit door (baseline check #25): remove a song and all
+     * its versions from the app.
+     *
+     * Decision (safety side, recorded here as the canonical reasoning):
+     * the real files are NEVER deleted from the device. A generated song
+     * in Downloads may be the user's only copy, and this app holds only
+     * MediaStore references to files other apps (the browser, Suno's
+     * share sheet) wrote. "Delete" in this app therefore means: the
+     * library rows go away, the resume point and history entries for the
+     * song go away, and every version URI joins the ignore list so the
+     * importer never brings the song back. The confirmation dialog says
+     * exactly this before it happens.
+     */
+    fun deleteSong(songId: String) {
+        val snap = snapshot()
+        val target = snap.song(songId) ?: return
+        for (v in target.versions) {
+            dao.addIgnoredUri(v.uri)
+            dao.deleteVersion(v.id)
+        }
+        dao.deleteSong(songId)
+        if (snap.resume?.songId == songId) dao.clearResume()
+        dao.clearHistoryForSong(songId)
+    }
+
+    /**
+     * Discard one inbox item (baseline check #25): the file leaves 入れる
+     * for good. Same rule as [deleteSong] — the real file stays on the
+     * device; its URI is ignored so it is not re-imported.
+     */
+    fun discardPending(pendingId: String) {
+        val item = dao.pending().firstOrNull { it.id == pendingId } ?: return
+        dao.addIgnoredUri(item.uri)
+        dao.deletePending(pendingId)
+    }
+
+    /** Record one play for the history (baseline check #23). */
+    fun recordPlay(songId: String, versionId: String, atMs: Long) {
+        dao.addHistory(HistoryEntity(songId, versionId, atMs))
     }
 
     fun saveResume(songId: String, versionId: String, positionMs: Long) {
