@@ -65,7 +65,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private lateinit var library: Library
     private var snapshot: LibrarySnapshot? = null
 
-    private var tab = 0 // 0 棚 / 1 いま / 2 入れる
+    private var tab = 0 // 0 棚 / 1 入れる (v0.8.0: the 「いま」 tab is
+    // abolished — the player lives in the mini player's expanded sheet)
+    private var sheetOpen = false
     private var filter = ShelfFilter.RECENT
     private var showLyrics = true
     private var currentVersionId: String? = null
@@ -102,6 +104,8 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private lateinit var contentFrame: FrameLayout
     private lateinit var tabBar: FrameLayout
     private lateinit var miniPlayer: LinearLayout
+    /** Full-screen overlay holding the expanded player sheet. */
+    private lateinit var sheetFrame: FrameLayout
     private var miniPlayView: TextView? = null
     private var miniVisible = false
     private var lastPollPlaying = false
@@ -128,7 +132,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         // Rotation recreates the activity; without this the selected tab and
         // a running sleep timer silently reset (playback audit, v0.5.0).
         if (savedInstanceState != null) {
-            tab = savedInstanceState.getInt("tab", 0)
+            // Clamp: pre-v0.8.0 state could carry tab=2 (old 入れる index).
+            tab = savedInstanceState.getInt("tab", 0).coerceIn(0, 1)
+            sheetOpen = savedInstanceState.getBoolean("sheetOpen", false)
             val mins = savedInstanceState.getInt("sleepMinutes", -1)
             sleepMinutes = if (mins > 0) mins else null
             sleepMinutes?.let { m ->
@@ -151,7 +157,31 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         root.addView(miniPlayer)
         tabBar = buildTabBar()
         root.addView(tabBar)
+        // The expanded player sheet is the topmost layer: it covers the
+        // tabs and the mini player while open (Apple Music style).
+        sheetFrame = FrameLayout(this).apply {
+            setBackgroundColor(Ui.BG)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            visibility = View.GONE
+        }
+        root.addView(sheetFrame)
         setContentView(root)
+        // Back closes the sheet before it leaves the app.
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : androidx.activity.OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (sheetOpen) {
+                        closeSheet()
+                    } else {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            },
+        )
         // Edge-to-edge: keep content clear of the status bar, and the bars
         // clear of the gesture area. In the v0.5.0 field screenshot the tab
         // labels sat inside the gesture inset and were clipped by the home
@@ -170,6 +200,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 lp.bottomMargin = Ui.dp(this, TAB_BAR_DP + MINI_GAP_DP) + bottomInset
                 miniPlayer.layoutParams = lp
             }
+            // The sheet is full-screen: its own content keeps clear of
+            // the status bar and the gesture area instead.
+            sheetFrame.setPadding(0, bars.top, 0, bars.bottom)
             applyContentPadding()
             insets
         }
@@ -190,6 +223,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt("tab", tab)
+        outState.putBoolean("sheetOpen", sheetOpen)
         outState.putInt("sleepMinutes", sleepMinutes ?: -1)
     }
 
@@ -262,7 +296,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
         }
-        listOf("棚", "いま", "入れる").forEachIndexed { i, label ->
+        listOf("棚", "入れる").forEachIndexed { i, label ->
             val tv = Ui.text(this, label, Ui.TYPE_MICRO, Ui.MUTED, bold = false).apply {
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
@@ -290,8 +324,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     /**
      * Mini player (v0.4.0): the Apple Music signature bar floating just
-     * above the tab bar — small artwork, title, play/pause; tap opens いま.
-     * Shown whenever something is loaded, except on the いま screen itself.
+     * above the tab bar — small artwork, title, play/pause; tap opens the
+     * expanded player sheet (v0.8.0; the 「いま」 tab it used to open is
+     * abolished). Shown whenever something is loaded, except while the
+     * sheet itself is open.
      * No real background blur is available to plain Views, so the surface is
      * a near-opaque tint with a hairline edge (same approach as the tab bar).
      */
@@ -321,7 +357,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             }
             tag = "miniplayer"
             visibility = View.GONE
-            setOnClickListener { tab = 1; render() }
+            setOnClickListener { openSheet() }
         }
         return bar
     }
@@ -329,7 +365,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private fun updateMiniPlayer(snap: LibrarySnapshot) {
         val version = currentVersionId?.let { snap.version(it) }
         val song = version?.let { snap.song(it.songId) }?.song
-        miniVisible = tab != 1 && song != null
+        miniVisible = !sheetOpen && song != null
         miniPlayer.visibility = if (miniVisible) View.VISIBLE else View.GONE
         applyContentPadding()
         miniPlayView = null
@@ -378,12 +414,43 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 onFilter = { filter = it; render() },
                 cb = this,
             )
-            1 -> Screens.now(
+            else -> Screens.inbox(this, snap, this)
+        }
+        contentFrame.addView(view)
+        // Two tabs since v0.8.0. The old 「いま」 tab also carried a ▶
+        // glyph that read as a play button (minimal audit O17, blocking
+        // noise) — it is gone with the tab.
+        val glyphs = listOf("♫", "⬇")
+        for (i in 0..1) {
+            val tv = tabBar.findViewWithTag<TextView>("tab-$i") ?: continue
+            val active = i == tab
+            val dot = if (i == 1 && snap.pending.isNotEmpty()) " ●" else ""
+            // Icon larger than its label, Apple Music tab proportions.
+            val label = glyphs[i] + "\n" + listOf("棚", "入れる")[i] + dot
+            val span = android.text.SpannableString(label)
+            span.setSpan(
+                android.text.style.RelativeSizeSpan(1.7f), 0, glyphs[i].length,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+            tv.text = span
+            tv.setTextColor(if (active) Ui.ACCENT else Ui.MUTED)
+            tv.setTypeface(tv.typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        }
+        sheetFrame.visibility = if (sheetOpen) View.VISIBLE else View.GONE
+        if (sheetOpen) renderSheet(snap)
+        updateMiniPlayer(snap)
+    }
+
+    /** Builds the expanded player sheet's content for the loaded song. */
+    private fun renderSheet(snap: LibrarySnapshot) {
+        sheetFrame.removeAllViews()
+        sheetFrame.addView(
+            Screens.playerSheet(
                 this, snap,
                 currentVersionId = currentVersionId,
                 isPlaying = activePlayer()?.isPlaying == true,
                 // v0.6.0: the resume position is only shown when it belongs
-                // to the version on screen. Before, any song's Now screen
+                // to the version on screen. Before, any song's player
                 // inherited the resume song's position (the field screenshot
                 // showed the sample song's 0:05 against a 3:53 song), which
                 // made a never-started player look "loaded at 0:05".
@@ -394,26 +461,32 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 onToggleInfoTab = { showLyrics = it; render() },
                 cb = this,
             )
-            else -> Screens.inbox(this, snap, this)
+        )
+    }
+
+    /** Opens the player sheet (mini player tap). Only meaningful while a
+     *  song is loaded — the sheet has no empty state (audit I21). */
+    private fun openSheet() {
+        val snap = snapshot ?: return
+        val hasSong = currentVersionId?.let { snap.version(it) } != null ||
+            snap.resume != null
+        if (!hasSong) return
+        sheetOpen = true
+        render()
+        // Slide up from the mini player's edge (audit §5 stage display:
+        // the expansion itself shows where the sheet came from).
+        sheetFrame.post {
+            val h = sheetFrame.height
+            if (h > 0 && sheetOpen) {
+                sheetFrame.translationY = h.toFloat()
+                sheetFrame.animate().translationY(0f).setDuration(260).start()
+            }
         }
-        contentFrame.addView(view)
-        val glyphs = listOf("♫", "▶", "⬇")
-        for (i in 0..2) {
-            val tv = tabBar.findViewWithTag<TextView>("tab-$i") ?: continue
-            val active = i == tab
-            val dot = if (i == 2 && snap.pending.isNotEmpty()) " ●" else ""
-            // Icon larger than its label, Apple Music tab proportions.
-            val label = glyphs[i] + "\n" + listOf("棚", "いま", "入れる")[i] + dot
-            val span = android.text.SpannableString(label)
-            span.setSpan(
-                android.text.style.RelativeSizeSpan(1.7f), 0, glyphs[i].length,
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-            )
-            tv.text = span
-            tv.setTextColor(if (active) Ui.ACCENT else Ui.MUTED)
-            tv.setTypeface(tv.typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-        }
-        updateMiniPlayer(snap)
+    }
+
+    private fun closeSheet() {
+        sheetOpen = false
+        render()
     }
 
     // ---------- import ----------
@@ -621,7 +694,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (tab == 1) render()
+            if (sheetOpen) render()
             if (!isPlaying) saveResumeNow()
         }
 
@@ -799,9 +872,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                         lastPollPlaying = c.isPlaying
                         // Artwork breathes with playback: full size while
                         // playing, settled smaller when paused.
-                        if (tab == 1) {
+                        if (sheetOpen) {
                             val target = if (c.isPlaying) 1f else 0.86f
-                            contentFrame.findViewWithTag<View>("artwork")?.animate()
+                            sheetFrame.findViewWithTag<View>("artwork")?.animate()
                                 ?.scaleX(target)?.scaleY(target)
                                 ?.setDuration(450)
                                 ?.setInterpolator(android.view.animation.OvershootInterpolator(0.7f))
@@ -809,11 +882,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                         }
                     }
                 }
-                if (c != null && tab == 1) {
-                    val seek = contentFrame.findViewWithTag<SeekBar>("seek")
-                    val remain = contentFrame.findViewWithTag<TextView>("remain")
-                    val elapsed = contentFrame.findViewWithTag<TextView>("elapsed")
-                    val play = contentFrame.findViewWithTag<TextView>("playbtn")
+                if (c != null && sheetOpen) {
+                    val seek = sheetFrame.findViewWithTag<SeekBar>("seek")
+                    val remain = sheetFrame.findViewWithTag<TextView>("remain")
+                    val elapsed = sheetFrame.findViewWithTag<TextView>("elapsed")
+                    val play = sheetFrame.findViewWithTag<TextView>("playbtn")
                     if (seek != null && !seek.isPressed) {
                         // The bar's max starts from the stored metadata
                         // duration, which can be 0 or stale for real files;
@@ -868,15 +941,18 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     override fun onPlaySong(songId: String) {
         // v0.6.0 experience change, Apple Music style: play in place. The
         // tapped song starts where the user is (shelf / inbox) and the
-        // mini player appears with it; tapping the mini player opens Now.
-        // Before, the tap also jumped to the Now tab — and, with no live
-        // controller, silently did nothing at all.
+        // mini player appears with it; tapping the mini player opens the
+        // player sheet (v0.8.0). Before v0.6.0, the tap also jumped to a
+        // player tab — and, with no live controller, silently did nothing.
         requestPlaySong(songId)
     }
 
     override fun onOpenNow() {
-        tab = 1
-        render()
+        openSheet()
+    }
+
+    override fun onClosePlayerSheet() {
+        closeSheet()
     }
 
     override fun onTogglePlayPause() {
@@ -996,7 +1072,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private val sleepRunnable = Runnable {
         activePlayer()?.pause()
         sleepMinutes = null
-        if (tab == 1) render()
+        if (sheetOpen) render()
     }
 
     // ---------- permission / onboarding ----------
@@ -1066,7 +1142,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 io.execute {
                     library.unbundleVersion(version.id)
                     mainHandler.post {
-                        tab = 2 // Show where it landed: 入れる.
+                        // Show where it landed: close the sheet (the
+                        // version it showed is gone) and go to 入れる.
+                        sheetOpen = false
+                        tab = 1
                         refresh()
                     }
                 }

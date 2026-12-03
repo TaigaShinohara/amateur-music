@@ -18,7 +18,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -34,10 +33,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Callbacks from the three screens back to the host activity. */
+/** Callbacks from the two screens and the player sheet back to the host. */
 interface ScreenCallbacks {
     fun onPlaySong(songId: String)
     fun onOpenNow()
+    fun onClosePlayerSheet()
     fun onTogglePlayPause()
     fun onNextTrack()
     fun onPreviousTrack()
@@ -228,19 +228,9 @@ object Ui {
         }
     }
 
-    /**
-     * Now Playing ambient background (v0.4.0): the artwork color, washed out
-     * toward the theme background, fading to plain BG by mid-screen — the
-     * blurred-artwork glow Apple Music puts behind the player.
-     */
-    fun ambientGradient(seed: String): GradientDrawable {
-        val base = artworkBaseColor(seed)
-        val tint = if (dark) mix(base, Color.BLACK, 0.42f) else mix(base, Color.WHITE, 0.52f)
-        return GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(tint, mix(tint, BG, 0.55f), BG),
-        )
-    }
+    // The v0.4.0 ambient gradient (artwork color washed over the player
+    // background) was removed in v0.8.0: minimal audit D2 judged it pure
+    // decoration, and the expanded player sheet uses the plain BG.
 
     /** Filled red pill button (primary action). */
     fun primaryButton(c: Context, label: String, onClick: () -> Unit): Button =
@@ -535,8 +525,19 @@ object Screens {
         return row
     }
 
-    // ---------- いま ----------
-    fun now(
+    // ---------- 展開シート（旧「いま」） ----------
+    /**
+     * The player as the mini player's expanded sheet (minimal audit §5,
+     * v0.8.0): the 「いま」 tab is abolished (S2, blocking noise — the
+     * mini player owns playback now) and everything it held moves here.
+     * A-face (always visible when open): artwork / title+star / the one
+     * canonical service・model line / version chips / seek+times /
+     * transport. B-face (below, reached by scrolling the sheet): sleep
+     * timer under the transport, then lyrics・prompt segments, edit,
+     * unbundle. The sheet only opens while a song is loaded, so the old
+     * empty state (I21) is gone with the tab.
+     */
+    fun playerSheet(
         c: Context,
         snap: LibrarySnapshot,
         currentVersionId: String?,
@@ -550,40 +551,46 @@ object Screens {
         Ui.applyTheme(c)
         val col = Ui.column(c).apply {
             setBackgroundColor(Ui.BG)
-            // DR-06's in-column 140dp clearance is superseded (v0.6.0):
-            // the host now ends the whole content area above the tab bar
-            // (and the mini player), so nothing here can slide under a
-            // bar at any scroll position. This padding is breathing room.
-            setPadding(Ui.dp(c, 24), Ui.dp(c, 20), Ui.dp(c, 24), Ui.dp(c, 24))
+            setPadding(Ui.dp(c, 24), Ui.dp(c, 12), Ui.dp(c, 24), Ui.dp(c, 24))
         }
         val current = currentVersionId?.let { snap.version(it) }
         val song = current?.let { snap.song(it.songId) }?.song ?: snap.resume?.let { snap.song(it.songId) }?.song
         if (song == null || current == null) {
-            col.addView(Ui.text(c, "まだ何も聞いていません", Ui.TYPE_TITLE, Ui.TEXT, bold = true))
-            col.addView(Ui.text(c, "棚から曲を選ぶと、ここで聞けます。", 14f, Ui.MUTED))
+            // Defensive only: the host opens the sheet solely when a song
+            // is loaded, so there is nothing to say here (I21 removed).
             return Ui.scroll(c, col)
         }
         val swv = snap.song(song.id)!!
 
-        // Sheet grabber, like the Apple Music player sheet.
-        col.addView(View(c).apply {
+        // Grabber (N1/D3): on a tab screen this pill was a visual lie; on
+        // the actual sheet it is the sheet's own handle — and its tap
+        // target: tapping the grabber row closes the sheet.
+        val grabberRow = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            tag = "grabber"
+            minimumHeight = Ui.dp(c, 32)
+            setOnClickListener { cb.onClosePlayerSheet() }
+        }
+        grabberRow.addView(View(c).apply {
             background = Ui.card(c, Ui.RADIUS_PILL, Ui.GRABBER)
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 36), Ui.dp(c, 5)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = Ui.dp(c, 16)
-            }
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 36), Ui.dp(c, 5))
         })
+        col.addView(grabberRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { bottomMargin = Ui.dp(c, 8) })
 
-        // Big artwork, Now Playing style. It sits slightly larger while
-        // playing and settles smaller when paused (Apple Music behavior);
+        // Big artwork, Now Playing style (slightly smaller than the old
+        // tab's 264dp — audit N3). It sits slightly larger while playing
+        // and settles smaller when paused (Apple Music behavior);
         // MainActivity animates the transition, this sets the resting state.
-        val art = Ui.artwork(c, song.id, 264, Ui.RADIUS_TILE).apply {
+        val art = Ui.artwork(c, song.id, 240, Ui.RADIUS_TILE).apply {
             tag = "artwork"
             elevation = Ui.dp(c, 12).toFloat()
             val s = if (isPlaying) 1f else 0.86f
             scaleX = s
             scaleY = s
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 264), Ui.dp(c, 264)).apply {
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 240), Ui.dp(c, 240)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 topMargin = Ui.dp(c, 8)
                 bottomMargin = Ui.dp(c, 24)
@@ -674,7 +681,7 @@ object Screens {
         col.addView(times)
 
         // Transport row, Apple Music spacing: prev / big plain play glyph /
-        // next, dark on the ambient background (no red circle).
+        // next, dark on the plain background (no red circle).
         val transport = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -701,6 +708,16 @@ object Screens {
         transport.addView(skipButton(true) { cb.onNextTrack() })
         col.addView(transport)
 
+        // Sleep timer (F7, B): minimal audit N15 moves it directly under
+        // the transport — on the old tab screen it sat at the very bottom
+        // of a long scroll, the deepest spot in the app.
+        col.addView(Ui.text(c, sleepLabel, 15f, Ui.ACCENT_TEXT, bold = true).apply {
+            gravity = Gravity.CENTER
+            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
+            setPadding(0, Ui.dp(c, 6), 0, 0)
+            setOnClickListener { cb.onSleepTimerTap() }
+        })
+
         // Info tabs as an Apple-style segmented control.
         val tabs = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -724,12 +741,16 @@ object Screens {
         tabs.addView(segment("プロンプト・生成情報", !showLyrics) { onToggleInfoTab(false) })
         col.addView(tabs)
         val body = if (showLyrics) {
-            song.lyrics.ifEmpty { "歌詞はまだ付いていません。下の「歌詞・プロンプトを編集」から貼れます。" }
+            // Minimal audit W5/R11: the second half re-explained the edit
+            // button sitting directly below. The state alone remains.
+            song.lyrics.ifEmpty { "歌詞はまだ付いていません。" }
         } else {
+            // Minimal audit R2: service/model used to appear twice in this
+            // one sheet (under the title AND in this tab). The line under
+            // the title is the canonical one (N6); this tab keeps only
+            // what is unique to it — the prompt and the date made.
             buildString {
                 append("プロンプト：").append(song.prompt.ifEmpty { "—" }).append("\n")
-                append("サービス：").append(song.service.ifEmpty { "—" }).append("\n")
-                append("モデル：").append(song.model.ifEmpty { "—" }).append("\n")
                 append("作った日：").append(Ui.formatDate(song.createdAtMs))
             }
         }
@@ -745,37 +766,20 @@ object Screens {
         col.addView(editRow)
 
         // R2-01 の導線はここ（DR-10 で移設）：管理操作は再生フローの外、
-        // 編集ボタンと同じ並びに置く。文言と赤は明示のまま、格は補助操作。
-        col.addView(Ui.text(c, "このバージョンを外す（入れるへ戻す）", 13f, Ui.ACCENT_TEXT).apply {
+        // 編集ボタンと同じ並びに置く。Minimal audit W6: the destination
+        // （入れるへ戻す） is explained by the confirmation dialog, so the
+        // link itself shortens to the action alone.
+        col.addView(Ui.text(c, "バージョンを外す", 13f, Ui.ACCENT_TEXT).apply {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = Ui.dp(c, 48) // DR-03 touch target
             setPadding(0, Ui.dp(c, 4), 0, 0)
             setOnClickListener { cb.onUnbundleVersion(current) }
         })
 
-        col.addView(Ui.text(c, sleepLabel, 15f, Ui.ACCENT_TEXT, bold = true).apply {
-            gravity = Gravity.CENTER
-            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
-            setPadding(0, Ui.dp(c, 10), 0, 0)
-            setOnClickListener { cb.onSleepTimerTap() }
-        })
-        // Ambient background: the artwork color washed toward BG, behind a
-        // transparent content column (v0.4.0).
-        col.setBackgroundColor(Color.TRANSPARENT)
-        val frame = FrameLayout(c).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            setBackgroundColor(Ui.BG)
-        }
-        frame.addView(View(c).apply {
-            background = Ui.ambientGradient(song.id)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-        })
-        frame.addView(Ui.scroll(c, col))
-        return frame
+        // Minimal audit D2/N2: the ambient gradient background (v0.4.0)
+        // was pure decoration with no judgment sentence — it does not
+        // move into the sheet. The sheet is a plain BG surface.
+        return Ui.scroll(c, col)
     }
 
     // ---------- 入れる ----------
