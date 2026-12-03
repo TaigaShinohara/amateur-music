@@ -198,7 +198,29 @@ class ScreenScreenshotTest {
         assertTrue("lyrics tab", texts.any { it == "歌詞" })
         assertTrue("prompt tab", texts.any { it == "プロンプト・生成情報" })
         assertTrue("sleep timer", texts.any { it.contains("スリープタイマー") })
-        assertTrue("song text edit (R2-03)", texts.any { it == "歌詞・プロンプトを編集" })
+        assertTrue("song text edit (R2-03, +title #24)", texts.any { it == "曲名・歌詞・プロンプトを編集" })
+        // v0.9.0 baseline additions, all inside the existing sheet:
+        assertTrue("shuffle button (#6)", activity.window.decorView.findViewWithTag<View>("shuffle") != null)
+        assertTrue("repeat button (#7)", activity.window.decorView.findViewWithTag<View>("repeat") != null)
+        assertTrue("seek back (#4)", texts.any { it == "-10秒" })
+        assertTrue("seek forward (#4)", texts.any { it == "+10秒" })
+        assertTrue("speed label (#5)", texts.any { it == "1.0×" })
+        assertTrue("volume label (#41)", texts.any { it == "音量" })
+        assertTrue("volume slider (#41)", activity.window.decorView.findViewWithTag<View>("volumebar") != null)
+        assertTrue("queue segment (#13)", texts.any { it == "つぎ" })
+        assertTrue("delete song link (#25)", texts.any { it == "この曲を削除" })
+        assertTrue("crossfade setting (#8)", texts.any { it == "クロスフェード" })
+        // The queue segment shows the (empty, in tests) queue state.
+        val queueSeg = findText(activity.window.decorView, "つぎ")
+        assertTrue("queue segment exists", queueSeg != null)
+        queueSeg!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        texts = allTexts(activity.window.decorView)
+        assertTrue("empty queue state (#13)", texts.any { it == "キューはまだありません" })
+        val lyricsSeg = findText(activity.window.decorView, "歌詞")
+        assertTrue("lyrics segment exists", lyricsSeg != null)
+        lyricsSeg!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
         // Minimal audit W6: the unbundle link is the short action label;
         // the destination is the confirmation dialog's job.
         assertTrue("unbundle link shortened (W6)", texts.any { it == "バージョンを外す" })
@@ -339,6 +361,18 @@ class ScreenScreenshotTest {
             override fun onEditSongText(song: Song) {}
             override fun onPastePending(item: PendingItem) {}
             override fun onResolvePending(item: PendingItem, targetSongId: String?) {}
+            override fun onSongLongPress(songId: String) {}
+            override fun onToggleShuffle() {}
+            override fun onToggleRepeat() {}
+            override fun onSeekBy(deltaMs: Long) {}
+            override fun onSpeedTap() {}
+            override fun onVolumeChange(level: Int) {}
+            override fun onSheetTab(index: Int) {}
+            override fun onQueueMove(index: Int, delta: Int) {}
+            override fun onQueueRemove(index: Int) {}
+            override fun onDeleteSong(song: Song) {}
+            override fun onDiscardPending(item: PendingItem) {}
+            override fun onCrossfadeToggle() {}
         }
         val shown = Screens.shelf(
             ctx, snap, ShelfFilter.RECENT,
@@ -367,6 +401,38 @@ class ScreenScreenshotTest {
         // inside the card instead of overflowing its right edge.
         assertTrue("paste button (DR-05)", texts.any { it == "歌詞・プロンプトを貼る" })
         assertTrue("send-to-shelf button (DR-05)", texts.any { it == "棚へ送る" })
+        // v0.9.0 (#25): the discard exit exists on the card too.
+        assertTrue("discard link (#25)", texts.any { it == "破棄する" })
         shot(activity, "inbox")
+    }
+
+    @Test
+    fun shelfSearchFiltersAcrossAllSongs() {
+        // #19 (v0.9.0): the search chip opens a field; typing narrows
+        // the shelf to matches across ALL songs (not just the chip
+        // filter's set), and the resume card steps aside while typing.
+        val activity = launch(permissionAsked = true)
+        val root = activity.window.decorView
+        val chip = findText(root, "検索")
+        assertTrue("search chip exists (#19)", chip != null)
+        clickClickable(chip!!)
+        val field = root.findViewWithTag<android.widget.EditText>("searchfield")
+        assertTrue("search field opens (#19)", field != null)
+        field!!.setText("駅前")
+        shadowOf(Looper.getMainLooper()).idle()
+        val texts = allTexts(root)
+        assertTrue("match listed", texts.any { it == "駅前モーニング（サンプル）" })
+        // The non-match leaves the LIST; the one remaining occurrence
+        // is the mini player's title (it always shows the loaded song).
+        assertTrue(
+            "non-match hidden from list",
+            texts.count { it == "雨の日のテーマ（サンプル）" } == 1,
+        )
+        assertTrue(
+            "resume card hidden while searching",
+            texts.none { it == "続きから" || it == "続き" },
+        )
+        // Sort row is part of the shelf chrome now (#20).
+        assertTrue("sort row (#20)", texts.any { it.startsWith("並び替え：") })
     }
 }

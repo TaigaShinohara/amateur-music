@@ -247,6 +247,110 @@ class LibraryFlowTest {
     }
 
     @Test
+    fun renameSongChangesTitleButNotBaseKey() {
+        // #24 (v0.9.0): the title becomes editable; the bundling key must
+        // not move, or future versions would stop matching this song.
+        library.importScanned(
+            listOf(ScannedFile("uri://a1", "Ame no Theme.mp3", null, 60_000, 1_000))
+        )
+        val song = library.snapshot().songs.single().song
+        library.renameSong(song.id, " 雨のテーマ ")
+        val renamed = library.snapshot().songs.single().song
+        assertEquals("雨のテーマ", renamed.title)
+        assertEquals(song.baseKey, renamed.baseKey)
+        // A blank title is refused (the old title stays).
+        library.renameSong(song.id, "  ")
+        assertEquals("雨のテーマ", library.snapshot().songs.single().song.title)
+    }
+
+    @Test
+    fun deleteSongRemovesRowsAndBlocksReimport() {
+        // #25 (v0.9.0): delete removes the song, its versions, the resume
+        // point and its history — and the same URIs never come back,
+        // because every version URI joins the ignore list. The real
+        // files are not touched (the app holds references only).
+        library.importScanned(
+            listOf(
+                ScannedFile("uri://a1", "Ame no Theme.mp3", null, 60_000, 1_000),
+                ScannedFile("uri://a2", "Ame no Theme v2.mp3", null, 62_000, 2_000),
+                ScannedFile("uri://b1", "Eki Mae.mp3", "Eki Mae", 50_000, 3_000),
+            )
+        )
+        val ame = library.snapshot().songs.first { it.song.title == "Ame no Theme" }
+        val ameVersion = ame.versions.first()
+        library.saveResume(ame.song.id, ameVersion.id, 12_000)
+        library.recordPlay(ame.song.id, ameVersion.id, 5_000)
+
+        library.deleteSong(ame.song.id)
+        val snap = library.snapshot()
+        assertEquals(1, snap.songs.size)
+        assertEquals("Eki Mae", snap.songs.single().song.title)
+        assertEquals(null, snap.resume)
+        assertTrue(snap.history.isEmpty())
+
+        // Re-importing the deleted files brings nothing back.
+        val again = library.importScanned(
+            listOf(
+                ScannedFile("uri://a1", "Ame no Theme.mp3", null, 60_000, 1_000),
+                ScannedFile("uri://a2", "Ame no Theme v2.mp3", null, 62_000, 2_000),
+            )
+        )
+        assertEquals(0, again.addedSongs + again.addedVersions + again.addedPending)
+        assertEquals(1, library.snapshot().songs.size)
+    }
+
+    @Test
+    fun discardPendingRemovesItemAndBlocksReimport() {
+        // #25 (v0.9.0): discarding an inbox item is final for the app —
+        // the file is not re-imported on the next scan.
+        library.importScanned(
+            listOf(ScannedFile("uri://x1", "audio_999.mp3", null, 10_000, 4_000))
+        )
+        val item = library.snapshot().pending.single()
+        library.discardPending(item.id)
+        assertTrue(library.snapshot().pending.isEmpty())
+        val again = library.importScanned(
+            listOf(ScannedFile("uri://x1", "audio_999.mp3", null, 10_000, 4_000))
+        )
+        assertEquals(0, again.addedPending)
+        assertTrue(library.snapshot().pending.isEmpty())
+    }
+
+    @Test
+    fun recordPlayBuildsNewestFirstHistoryWithCollapseAndCap() {
+        // #23 (v0.9.0): history is newest-first; consecutive plays of
+        // the same song collapse into one entry; the store caps it.
+        library.importScanned(
+            listOf(
+                ScannedFile("uri://a1", "Ame no Theme.mp3", null, 60_000, 1_000),
+                ScannedFile("uri://b1", "Eki Mae.mp3", "Eki Mae", 50_000, 3_000),
+            )
+        )
+        val snap0 = library.snapshot()
+        val ame = snap0.songs.first { it.song.title == "Ame no Theme" }
+        val eki = snap0.songs.first { it.song.title == "Eki Mae" }
+        library.recordPlay(ame.song.id, ame.versions.first().id, 1_000)
+        library.recordPlay(ame.song.id, ame.versions.first().id, 2_000) // collapses
+        library.recordPlay(eki.song.id, eki.versions.first().id, 3_000)
+        val history = library.snapshot().history
+        assertEquals(2, history.size)
+        assertEquals(eki.song.id, history[0].songId)
+        assertEquals(3_000L, history[0].playedAtMs)
+        assertEquals(ame.song.id, history[1].songId)
+        assertEquals(2_000L, history[1].playedAtMs) // the later play wins
+
+        // Cap: alternating plays never grow past HISTORY_CAP.
+        repeat(80) { i ->
+            val s = if (i % 2 == 0) ame else eki
+            library.recordPlay(s.song.id, s.versions.first().id, 10_000L + i)
+        }
+        assertEquals(
+            com.taigashinohara.amateurmusic.data.LibraryDao.HISTORY_CAP,
+            library.snapshot().history.size,
+        )
+    }
+
+    @Test
     fun sleepTimerLabelCarriesNoOperationHint() {
         // Minimal audit W4/R10: the set-state label is the state alone;
         // the old （タップで変更） re-explanation is gone.

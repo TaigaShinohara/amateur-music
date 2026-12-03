@@ -42,6 +42,20 @@ class PlaybackRulesTest {
     }
 
     @Test
+    fun seekTargetClampsToTrackBounds() {
+        // ±10-second seek (#4, v0.9.0): plain addition mid-track.
+        assertEquals(40_000L, PlaybackRules.seekTarget(30_000L, 10_000L, 60_000L))
+        assertEquals(20_000L, PlaybackRules.seekTarget(30_000L, -10_000L, 60_000L))
+        // Never before 0.
+        assertEquals(0L, PlaybackRules.seekTarget(5_000L, -10_000L, 60_000L))
+        // Never into the end margin (seeking there ends the track).
+        assertEquals(59_000L, PlaybackRules.seekTarget(55_000L, 10_000L, 60_000L))
+        // Unknown duration: forward seeks pass through, backward clamps.
+        assertEquals(40_000L, PlaybackRules.seekTarget(30_000L, 10_000L, 0L))
+        assertEquals(0L, PlaybackRules.seekTarget(5_000L, -10_000L, 0L))
+    }
+
+    @Test
     fun startStalledOnlyWhenAskedToPlayButSilent() {
         // play() accepted (playWhenReady) but nothing playing or loading:
         // the silent stall the watchdog reports (v0.6.0).

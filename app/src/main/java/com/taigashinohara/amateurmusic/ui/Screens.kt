@@ -470,10 +470,12 @@ object Screens {
             ).apply { topMargin = Ui.dp(c, 20) })
         }
 
-        // Filters: exactly three, plus the search toggle at the row's
-        // end (v0.9.0, #19 — the gap check's placement: the chip row's
-        // extension, so no always-on element is added to the shelf; the
-        // field itself only exists while search is open).
+        // Filters: exactly three (CONCEPT_v2 fixes the chip set). The
+        // search toggle (#19) was first placed at this row's end, but
+        // four chips do not fit one line at phone width — the golden
+        // showed the search chip clipped at the screen edge. It lives
+        // in the sort row below instead (left end), in that row's quiet
+        // text-button style; the field itself only exists while open.
         val chips = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, Ui.dp(c, 20), 0, Ui.dp(c, 10))
@@ -481,10 +483,6 @@ object Screens {
         chips.addView(Ui.chip(c, "最近作った", filter == ShelfFilter.RECENT) { onFilter(ShelfFilter.RECENT) })
         chips.addView(Ui.chip(c, "★だけ", filter == ShelfFilter.STARRED) { onFilter(ShelfFilter.STARRED) })
         chips.addView(Ui.chip(c, "まだ聞いてない", filter == ShelfFilter.UNHEARD) { onFilter(ShelfFilter.UNHEARD) })
-        chips.addView(View(c).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
-        chips.addView(Ui.chip(c, "検索", searchOpen) { onSearchToggle() })
         col.addView(chips)
 
         if (searchOpen) {
@@ -526,13 +524,26 @@ object Screens {
             col.addView(field)
         }
 
-        // Sort (#20): one quiet right-aligned line under the chips,
-        // showing the current order; the choices live in the host's
-        // dialog so the shelf gains no permanent controls.
+        // Sort row (#20 + the #19 search toggle): one quiet line under
+        // the chips — search at the left end, the current order at the
+        // right. The sort choices live in the host's dialog, so the
+        // shelf gains no permanent controls beyond these two labels.
         val sortRow = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
+            gravity = Gravity.CENTER_VERTICAL
         }
+        sortRow.addView(Ui.text(
+            c, "検索", Ui.TYPE_CAPTION,
+            if (searchOpen) Ui.ACCENT_TEXT else Ui.MUTED, bold = searchOpen,
+        ).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = Ui.dp(c, 40)
+            setPadding(0, Ui.dp(c, 6), Ui.dp(c, 8), Ui.dp(c, 6))
+            setOnClickListener { onSearchToggle() }
+        })
+        sortRow.addView(View(c).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
         sortRow.addView(Ui.text(c, "並び替え：${sort.label} ▾", Ui.TYPE_CAPTION, Ui.MUTED).apply {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = Ui.dp(c, 40)
@@ -1080,7 +1091,9 @@ object Screens {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, Ui.dp(c, 14), 0, 0)
         }
-        editRow.addView(Ui.secondaryButton(c, "歌詞・プロンプトを編集") { cb.onEditSongText(song) })
+        // v0.9.0 (#24): the dialog behind this button also edits the
+        // title now, so the label names all three.
+        editRow.addView(Ui.secondaryButton(c, "曲名・歌詞・プロンプトを編集") { cb.onEditSongText(song) })
         col.addView(editRow)
 
         // R2-01 の導線はここ（DR-10 で移設）：管理操作は再生フローの外、
