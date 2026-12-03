@@ -10,6 +10,9 @@ object SleepTimer {
 
     fun label(minutes: Int?): String = when (minutes) {
         null -> "スリープタイマー"
-        else -> "あと${minutes}分で止まる（タップで変更）"
+        // Minimal audit W4/R10: the old label re-explained the operation
+        // （タップで変更） every time it was shown. The tappable look and
+        // one cycle through the options teach it; the state alone remains.
+        else -> "あと${minutes}分で止まる"
     }
 }

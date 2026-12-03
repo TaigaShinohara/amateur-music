@@ -37,7 +37,7 @@
             android:id="@+id/widget_sub"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="自分の生成曲の棚"
+            android:text="まだ聞いていません"
             android:textSize="12sp"
             android:textColor="@color/widget_muted" />
     </LinearLayout>

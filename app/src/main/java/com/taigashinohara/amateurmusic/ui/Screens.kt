@@ -303,6 +303,7 @@ object Screens {
         filter: ShelfFilter,
         permissionAsked: Boolean,
         hasPermission: Boolean,
+        hideResumeCard: Boolean = false,
         onFilter: (ShelfFilter) -> Unit,
         cb: ScreenCallbacks,
     ): View {
@@ -334,17 +335,21 @@ object Screens {
         // line is guaranteed here, and the collapse animation below is
         // designed around that single line.
         val titleTv = Ui.text(c, "アマチュアミュージック", Ui.TYPE_DISPLAY, Ui.TEXT, bold = true)
-        val subTv = Ui.text(c, "自分の生成曲の棚", 15f, Ui.MUTED)
         col.addView(titleTv)
-        col.addView(subTv)
+        // Minimal audit I14/R6: the subtitle 「自分の生成曲の棚」 only
+        // restated the app name's definition under the title (the user
+        // approved its removal together with the CONCEPT_v2 subtitle
+        // mandate, v0.8.0). The title stands alone now.
 
         if (!permissionAsked) {
             val card = Ui.column(c).apply {
                 background = Ui.card(c, Ui.RADIUS_CARD, Ui.SURFACE)
                 setPadding(Ui.dp(c, 18), Ui.dp(c, 16), Ui.dp(c, 18), Ui.dp(c, 16))
             }
-            card.addView(Ui.text(c, "ダウンロードした曲を、自動で棚に入れます", 16f, Ui.TEXT, bold = true))
-            card.addView(Ui.text(c, "置き場へのアクセスを1回だけ許可してください。あとからでもできます。", 13f, Ui.MUTED))
+            // Minimal audit W1/W2/R8: the old description line only
+            // restated the heading and the 「あとで」 button. The "1回だけ"
+            // fact moves into the heading; the card is heading + 2 buttons.
+            card.addView(Ui.text(c, "ダウンロードした曲を、自動で棚に入れます（許可は1回だけ）", 16f, Ui.TEXT, bold = true))
             val row = LinearLayout(c).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, Ui.dp(c, 12), 0, 0)
@@ -375,8 +380,13 @@ object Screens {
             ).apply { topMargin = Ui.dp(c, 18) })
         }
 
-        // 続き (resume) — big grouped card with artwork + round red play button.
-        val resume = snap.resume
+        // 続き (resume) — big grouped card; the whole card is the tap
+        // target. Minimal audit R1: while the resume song is the one
+        // loaded in the player (the mini player is showing it), the card
+        // would say the same thing a second time on the same screen, so
+        // the host hides it (hideResumeCard) and the song simply stays
+        // in the list below.
+        val resume = if (hideResumeCard) null else snap.resume
         val resumeSong = resume?.let { snap.song(it.songId) }
         if (resume != null && resumeSong != null) {
             val v = resumeSong.versions.firstOrNull { it.id == resume.versionId } ?: resumeSong.versions.firstOrNull()
@@ -401,14 +411,9 @@ object Screens {
             ).filter { it.isNotEmpty() }.joinToString(" ・ ")
             texts.addView(Ui.text(c, meta, 13f, Ui.MUTED))
             card.addView(texts)
-            card.addView(Ui.text(c, "▶", 20f, Color.WHITE, bold = true).apply {
-                gravity = Gravity.CENTER
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Ui.ACCENT)
-                }
-                layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
-            })
+            // Minimal audit O3/R7: the round ▶ button inside the card
+            // duplicated the whole-card tap (and the shelf rows have no
+            // such button). Removed — the card tap is the one action.
             col.addView(card, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = Ui.dp(c, 20) })
@@ -448,16 +453,15 @@ object Screens {
             // Section heading, Apple Music "Library" rhythm: bold header,
             // then rows separated by hairlines that start at the artwork's
             // right edge (text column), never under the artwork itself.
-            // DR-04: the RECENT heading no longer repeats the chip's wording
-            // (chip 最近作った + heading 最近作った曲 said the same thing twice).
-            val heading = when (filter) {
-                ShelfFilter.RECENT -> "新着"
-                ShelfFilter.STARRED -> "★の曲"
-                ShelfFilter.UNHEARD -> "まだ聞いてない曲"
+            // DR-04 renamed the RECENT heading to 「新着」 (information the
+            // chip does not carry). Minimal audit I15/R5: the STARRED and
+            // UNHEARD headings only repeated the selected chip's wording,
+            // so they are gone entirely — only 「新着」 remains.
+            if (filter == ShelfFilter.RECENT) {
+                col.addView(Ui.text(c, "新着", Ui.TYPE_TITLE, Ui.TEXT, bold = true).apply {
+                    setPadding(0, Ui.dp(c, 16), 0, Ui.dp(c, 2))
+                })
             }
-            col.addView(Ui.text(c, heading, Ui.TYPE_TITLE, Ui.TEXT, bold = true).apply {
-                setPadding(0, Ui.dp(c, 16), 0, Ui.dp(c, 2))
-            })
             val hairlinePx = (c.resources.displayMetrics.density * 0.5f).toInt().coerceAtLeast(1)
             listed.forEachIndexed { i, swv ->
                 col.addView(songRow(c, swv, cb))
@@ -473,8 +477,8 @@ object Screens {
         }
         val sv = Ui.scroll(c, col)
         // Large-title collapse: as the shelf scrolls, the big title shrinks
-        // toward a compact size and the subtitle fades out (Apple Music
-        // large-title behavior, approximated on a plain ScrollView).
+        // toward a compact size (Apple Music large-title behavior,
+        // approximated on a plain ScrollView).
         titleTv.pivotX = 0f
         sv.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             if (titleTv.height > 0) titleTv.pivotY = titleTv.height.toFloat()
@@ -482,7 +486,6 @@ object Screens {
             val s = 1f - 0.26f * f
             titleTv.scaleX = s
             titleTv.scaleY = s
-            subTv.alpha = 1f - f
         }
         return sv
     }
@@ -518,16 +521,17 @@ object Screens {
         ).filter { it.isNotEmpty() }.joinToString(" ・ ")
         texts.addView(Ui.text(c, sub, 13f, Ui.MUTED))
         row.addView(texts)
-        val badges = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
-        for (v in swv.versions) {
-            // DR-02: badge text is 12sp minimum (was 11sp) in the deeper
-            // text-red on the pale tint, which clears 4.5:1.
-            badges.addView(Ui.text(c, v.label, Ui.TYPE_MICRO, Ui.ACCENT_TEXT, bold = true).apply {
+        // Minimal audit I5/R9: the row used to carry one badge per version
+        // label — on the row, only "there are N versions" is read; the
+        // individual labels live on the player sheet's chips (the one
+        // canonical place). Compressed to a single count badge. DR-02
+        // sizing/color is unchanged (12sp text-red on the pale tint).
+        if (swv.versions.isNotEmpty()) {
+            row.addView(Ui.text(c, "v×${swv.versions.size}", Ui.TYPE_MICRO, Ui.ACCENT_TEXT, bold = true).apply {
                 background = Ui.card(c, Ui.RADIUS_PILL, Ui.ACCENT_BG)
                 setPadding(Ui.dp(c, 7), Ui.dp(c, 3), Ui.dp(c, 7), Ui.dp(c, 3))
             })
         }
-        row.addView(badges)
         return row
     }
 
@@ -784,10 +788,11 @@ object Screens {
         }
         col.addView(Ui.text(c, "入れる", Ui.TYPE_DISPLAY, Ui.TEXT, bold = true))
         if (snap.pending.isEmpty()) {
+            // Minimal audit W7: the second line （迷子の曲はありません)
+            // only restated the first. One line is the whole message.
             col.addView(Ui.text(c, "全部棚に入ってます", Ui.TYPE_HEADLINE, Ui.TEXT, bold = true).apply {
                 setPadding(0, Ui.dp(c, 14), 0, 0)
             })
-            col.addView(Ui.text(c, "迷子の曲はありません。", 14f, Ui.MUTED))
             return Ui.scroll(c, col)
         }
         col.addView(Ui.text(c, "未確定 ${snap.pending.size}件", 15f, Ui.MUTED))

@@ -38,8 +38,12 @@ class PlayerWidgetProvider : AppWidgetProvider() {
         fun buildViews(context: Context): RemoteViews {
             val prefs = context.getSharedPreferences("widget", Context.MODE_PRIVATE)
             val title = prefs.getString("nowTitle", null) ?: "アマチュアミュージック"
+            // Minimal audit R6: the no-song default subtitle was the
+            // app-name restatement 「自分の生成曲の棚」 (removed with the
+            // CONCEPT_v2 subtitle mandate, v0.8.0). The honest no-song
+            // state is "nothing played yet".
             val sub = prefs.getString("nowSub", null)?.takeIf { it.isNotEmpty() }
-                ?: "自分の生成曲の棚"
+                ?: "まだ聞いていません"
             val songId = prefs.getString("nowSongId", null)
             val views = RemoteViews(context.packageName, R.layout.widget_player)
             views.setTextViewText(R.id.widget_title, title)
