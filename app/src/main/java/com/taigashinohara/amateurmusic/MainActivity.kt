@@ -445,7 +445,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             tv.setTypeface(tv.typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
         }
         sheetFrame.visibility = if (sheetOpen) View.VISIBLE else View.GONE
-        if (sheetOpen) renderSheet(snap)
+        // When closed, drop the sheet's views too — a GONE frame still
+        // holding the last song's sheet would be stale weight (and made
+        // the closed state unverifiable in JVM tests).
+        if (sheetOpen) renderSheet(snap) else sheetFrame.removeAllViews()
         updateMiniPlayer(snap)
     }
 
