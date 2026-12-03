@@ -92,6 +92,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private var lastConnectError: String? = null
     private var connectSeq = 0
     private var lastPlayRequestSongId: String? = null
+    /** The song the player actually holds (set when a play executes and
+     *  on every media-item transition). Drives the R1 rule: while the
+     *  resume song is the loaded one, the shelf's resume card hides —
+     *  the mini player is already showing that song on the same screen. */
+    private var loadedSongId: String? = null
     private var pollingStarted = false
     private var destroyed = false
 
@@ -411,6 +416,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 this, snap, filter,
                 permissionAsked = prefs().getBoolean("permissionAsked", false),
                 hasPermission = hasAudioPermission(),
+                // R1: resume card and mini player would show the same
+                // song twice on one screen once it is the loaded one.
+                hideResumeCard = snap.resume != null && snap.resume.songId == loadedSongId,
                 onFilter = { filter = it; render() },
                 cb = this,
             )
@@ -473,15 +481,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         if (!hasSong) return
         sheetOpen = true
         render()
-        // Slide up from the mini player's edge (audit §5 stage display:
-        // the expansion itself shows where the sheet came from).
-        sheetFrame.post {
-            val h = sheetFrame.height
-            if (h > 0 && sheetOpen) {
-                sheetFrame.translationY = h.toFloat()
-                sheetFrame.animate().translationY(0f).setDuration(260).start()
-            }
-        }
+        // No slide animation: the sheet's appearance is instant so its
+        // resting state is always the whole story (the audit's staged-
+        // display check for the sheet is recorded as 未確認; a frozen
+        // mid-animation state under JVM screenshot tests would be worse
+        // than no animation).
     }
 
     private fun closeSheet() {
@@ -499,6 +503,8 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         io.execute {
             val files = MediaStoreScanner.scanDownloads(this)
             if (files.isNotEmpty()) library.importScanned(files)
+            // F16: once real songs exist, the first-run samples retire.
+            library.retireSamplesIfRealSongsExist()
             val snap = library.snapshot()
             mainHandler.post {
                 snapshot = snap
@@ -663,12 +669,28 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             return
         }
         if (announce) {
-            val reason = lastConnectError?.let { "（理由：$it）" } ?: ""
-            Toast.makeText(
-                this,
-                "再生サービスに接続できませんでした$reason。簡易再生します（画面を閉じると再生は止まります）",
-                Toast.LENGTH_LONG,
-            ).show()
+            // Minimal audit W3/R13: the full explanation (with the reason)
+            // is needed the first time the fallback ever takes over; on
+            // later takeovers the same long text is a re-read, so it
+            // shrinks to the short form. The limit itself (playback ends
+            // when the screen closes) is safety information and stays in
+            // both forms.
+            val firstTime = !prefs().getBoolean("fallbackAnnounced", false)
+            if (firstTime) {
+                prefs().edit().putBoolean("fallbackAnnounced", true).apply()
+                val reason = lastConnectError?.let { "（理由：$it）" } ?: ""
+                Toast.makeText(
+                    this,
+                    "再生サービスに接続できませんでした$reason。簡易再生します（画面を閉じると再生は止まります）",
+                    Toast.LENGTH_LONG,
+                ).show()
+            } else {
+                Toast.makeText(
+                    this,
+                    "接続できませんでした。簡易再生中（画面を閉じると止まります）",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
         }
         executePlaySong(songId)
     }
@@ -699,7 +721,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            mediaItem?.mediaId?.let { currentVersionId = it }
+            mediaItem?.mediaId?.let { mediaId ->
+                currentVersionId = mediaId
+                snapshot?.version(mediaId)?.let { loadedSongId = it.songId }
+            }
             updateWidgetTitle()
             render()
         }
@@ -822,6 +847,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             items.add(item)
         }
         if (items.isEmpty() || startIndex < 0) return
+        loadedSongId = songId
         c.setMediaItems(items, startIndex, startPos)
         c.prepare()
         c.play()
@@ -1092,11 +1118,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      *  deep-link to the system settings once it no longer does. */
     override fun onPermissionSettings() {
         if (hasAudioPermission()) {
-            AlertDialog.Builder(this)
-                .setTitle("取り込みの設定")
-                .setMessage("ダウンロードした曲の取り込みは有効です。新しい曲は自動で棚に入ります。")
-                .setPositiveButton("OK", null)
-                .show().apply { styleDialogButtons() }
+            // Minimal audit W8/R12: the gear used to open a dialog whose
+            // whole content was a status sentence the user had to dismiss
+            // — a state check does not need a dialog. The gear is now
+            // only the re-permission / settings route; the enabled state
+            // gets a transient toast, and a *stopped* state is what the
+            // shelf's persistent row is for.
+            Toast.makeText(this, "取り込みは有効です", Toast.LENGTH_SHORT).show()
             return
         }
         val asked = prefs().getBoolean("permissionAsked", false)
@@ -1226,6 +1254,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     override fun onResolvePending(item: PendingItem, targetSongId: String?) {
         io.execute {
             library.resolvePending(item.id, targetSongId)
+            // Resolving a real file can be the moment the first real song
+            // lands — the samples retire then too (F16).
+            library.retireSamplesIfRealSongsExist()
             mainHandler.post { refresh() }
         }
     }
