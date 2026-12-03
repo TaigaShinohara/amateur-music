@@ -3,21 +3,28 @@ package com.taigashinohara.amateurmusic.ui
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -29,6 +36,7 @@ import com.taigashinohara.amateurmusic.data.PendingItem
 import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongVersion
 import com.taigashinohara.amateurmusic.data.SongWithVersions
+import com.taigashinohara.amateurmusic.playback.LrcLine
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -52,7 +60,46 @@ interface ScreenCallbacks {
     fun onEditSongText(song: Song)
     fun onPastePending(item: PendingItem)
     fun onResolvePending(item: PendingItem, targetSongId: String?)
+
+    // v0.9.0 (baseline check): queue, transport and library-exit actions.
+    /** Shelf row long-press: the 次に再生／あとで再生 menu (#15). */
+    fun onSongLongPress(songId: String)
+    fun onToggleShuffle()
+    fun onToggleRepeat()
+    /** ±seconds seek buttons (#4). */
+    fun onSeekBy(deltaMs: Long)
+    /** Playback speed cycle button (#5). */
+    fun onSpeedTap()
+    /** In-sheet volume slider (#41): a STREAM_MUSIC level. */
+    fun onVolumeChange(level: Int)
+    /** Player sheet segment: 0 歌詞 / 1 つぎ / 2 生成情報. */
+    fun onSheetTab(index: Int)
+    /** Queue row ↑/↓ buttons (#14): move by [delta] (-1 / +1). */
+    fun onQueueMove(index: Int, delta: Int)
+    /** Queue row ✕ button (#14). */
+    fun onQueueRemove(index: Int)
+    /** Delete the whole song from the app (#25; files stay on device). */
+    fun onDeleteSong(song: Song)
+    /** Discard an inbox item for good (#25; the file stays on device). */
+    fun onDiscardPending(item: PendingItem)
+    /** Crossfade on/off (#8); the service reads the pref live. */
+    fun onCrossfadeToggle()
 }
+
+/** One queue row as the sheet renders it (#13). */
+data class QueueEntryView(
+    val versionId: String,
+    val title: String,
+    val sub: String,
+    val isCurrent: Boolean,
+)
+
+/** One play-history row as the sheet renders it (#23). */
+data class HistoryEntryView(
+    val songId: String,
+    val title: String,
+    val dateLabel: String,
+)
 
 enum class ShelfFilter { RECENT, STARRED, UNHEARD }
 
@@ -277,6 +324,11 @@ object Ui {
         return "%d:%02d".format(s / 60, s % 60)
     }
 
+    /** Playback speed label (#5): "1.0" / "0.75" / "1.25" — whole speeds
+     *  keep their ".0" so the cycle reads as one family of values. */
+    fun formatSpeed(speed: Float): String =
+        if (speed == speed.toInt().toFloat()) "${speed.toInt()}.0" else speed.toString()
+
     fun formatDate(ms: Long): String =
         SimpleDateFormat("yyyy/MM/dd", Locale.JAPAN).format(Date(ms))
 
@@ -294,6 +346,15 @@ object Screens {
         permissionAsked: Boolean,
         hasPermission: Boolean,
         hideResumeCard: Boolean = false,
+        // v0.9.0: search (#19) and sort (#20). The visible list — and the
+        // play queue — both come from ShelfQuery with these values.
+        searchOpen: Boolean = false,
+        searchQuery: String = "",
+        searchFocus: Boolean = false,
+        sort: ShelfSort = ShelfSort.NEWEST,
+        onSearchToggle: () -> Unit = {},
+        onSearchQuery: (String) -> Unit = {},
+        onSortTap: () -> Unit = {},
         onFilter: (ShelfFilter) -> Unit,
         cb: ScreenCallbacks,
     ): View {
@@ -409,7 +470,10 @@ object Screens {
             ).apply { topMargin = Ui.dp(c, 20) })
         }
 
-        // Filters: exactly three.
+        // Filters: exactly three, plus the search toggle at the row's
+        // end (v0.9.0, #19 — the gap check's placement: the chip row's
+        // extension, so no always-on element is added to the shelf; the
+        // field itself only exists while search is open).
         val chips = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, Ui.dp(c, 20), 0, Ui.dp(c, 10))
@@ -417,26 +481,86 @@ object Screens {
         chips.addView(Ui.chip(c, "最近作った", filter == ShelfFilter.RECENT) { onFilter(ShelfFilter.RECENT) })
         chips.addView(Ui.chip(c, "★だけ", filter == ShelfFilter.STARRED) { onFilter(ShelfFilter.STARRED) })
         chips.addView(Ui.chip(c, "まだ聞いてない", filter == ShelfFilter.UNHEARD) { onFilter(ShelfFilter.UNHEARD) })
+        chips.addView(View(c).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+        chips.addView(Ui.chip(c, "検索", searchOpen) { onSearchToggle() })
         col.addView(chips)
 
-        val filtered = when (filter) {
-            ShelfFilter.RECENT -> snap.songs.sortedByDescending { it.song.createdAtMs }
-            ShelfFilter.STARRED -> snap.songs.filter { it.song.starred }
-            ShelfFilter.UNHEARD -> snap.songs.filter { !it.song.heard }
+        if (searchOpen) {
+            val field = EditText(c).apply {
+                tag = "searchfield"
+                hint = "曲名・歌詞・プロンプトで検索"
+                // Set the text BEFORE the watcher: the initial value is
+                // state, not typing, and must not re-enter the callback.
+                setText(searchQuery)
+                setSingleLine(true)
+                textSize = Ui.TYPE_BODY
+                setTextColor(Ui.TEXT)
+                setHintTextColor(Ui.MUTED)
+                background = Ui.card(c, Ui.RADIUS_TILE, Ui.SURFACE)
+                setPadding(Ui.dp(c, 14), Ui.dp(c, 10), Ui.dp(c, 14), Ui.dp(c, 10))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = Ui.dp(c, 4) }
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, n: Int) {}
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, n: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        onSearchQuery(s?.toString() ?: "")
+                    }
+                })
+                // The host rebuilds this whole screen on every state
+                // change; while the user is typing, focus (and with it
+                // the keyboard) must land back in the new field or the
+                // second character has nowhere to go. The host passes
+                // searchFocus only when the field held focus before the
+                // rebuild, so unrelated renders never steal it.
+                if (searchFocus) {
+                    post {
+                        requestFocus()
+                        setSelection(text.length)
+                    }
+                }
+            }
+            col.addView(field)
         }
+
+        // Sort (#20): one quiet right-aligned line under the chips,
+        // showing the current order; the choices live in the host's
+        // dialog so the shelf gains no permanent controls.
+        val sortRow = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        sortRow.addView(Ui.text(c, "並び替え：${sort.label} ▾", Ui.TYPE_CAPTION, Ui.MUTED).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = Ui.dp(c, 40)
+            setPadding(Ui.dp(c, 8), Ui.dp(c, 6), 0, Ui.dp(c, 6))
+            setOnClickListener { onSortTap() }
+        })
+        col.addView(sortRow)
+
+        // The visible list is ShelfQuery's one definition (filter ->
+        // search -> sort); the play queue is built from the same list.
+        val visible = ShelfQuery.visible(snap, filter, searchQuery, sort)
         // DR-04: under RECENT the resume song already headlines the screen
         // in the 続き card (and in the mini player while it plays) — listing
         // it again directly underneath was the same song three times on one
         // screen. It stays listed under ★だけ / まだ聞いてない as usual.
-        val listed = if (filter == ShelfFilter.RECENT && resumeSong != null) {
-            filtered.filter { it.song.id != resumeSong.song.id }
+        // (Display-only rule: the queue still includes the song — the
+        // card is part of what the user sees.)
+        val listed = if (filter == ShelfFilter.RECENT && searchQuery.isBlank() && resumeSong != null) {
+            visible.filter { it.song.id != resumeSong.song.id }
         } else {
-            filtered
+            visible
         }
         if (listed.isEmpty()) {
-            // With a resume card on screen the shelf is not empty — the card
-            // above is the whole content, so no "nothing here" line.
-            if (resumeSong == null || filter != ShelfFilter.RECENT) {
+            if (searchQuery.isNotBlank()) {
+                col.addView(Ui.text(c, "「${searchQuery.trim()}」は見つかりませんでした", 14f, Ui.MUTED))
+            } else if (resumeSong == null || filter != ShelfFilter.RECENT) {
+                // With a resume card on screen the shelf is not empty — the
+                // card above is the whole content, so no "nothing here" line.
                 col.addView(Ui.text(c, "ここにはまだ何もありません", 14f, Ui.MUTED))
             }
         } else {
@@ -446,8 +570,10 @@ object Screens {
             // DR-04 renamed the RECENT heading to 「新着」 (information the
             // chip does not carry). Minimal audit I15/R5: the STARRED and
             // UNHEARD headings only repeated the selected chip's wording,
-            // so they are gone entirely — only 「新着」 remains.
-            if (filter == ShelfFilter.RECENT) {
+            // so they are gone entirely — only 「新着」 remains. While
+            // searching, the query itself is the heading's information,
+            // so no heading is added then either.
+            if (filter == ShelfFilter.RECENT && searchQuery.isBlank()) {
                 col.addView(Ui.text(c, "新着", Ui.TYPE_TITLE, Ui.TEXT, bold = true).apply {
                     setPadding(0, Ui.dp(c, 16), 0, Ui.dp(c, 2))
                 })
@@ -492,6 +618,15 @@ object Screens {
                 setBackgroundResource(ta.resourceId)
             }
             setOnClickListener { cb.onPlaySong(swv.song.id) }
+            // v0.9.0 (#15): long-press is where queue insertion lives —
+            // 次に再生／あとで再生. A tap stays "play now"; the long-press
+            // adds no always-visible element to the shelf, which is how
+            // it coexists with the minimal rules (decision recorded in
+            // the delivery log).
+            setOnLongClickListener {
+                cb.onSongLongPress(swv.song.id)
+                true
+            }
         }
         row.addView(Ui.artwork(c, swv.song.id, 52, Ui.RADIUS_TILE))
         val texts = Ui.column(c).apply {
@@ -543,9 +678,25 @@ object Screens {
         currentVersionId: String?,
         isPlaying: Boolean,
         positionMs: Long,
-        showLyrics: Boolean,
+        // v0.9.0: three segments — 0 歌詞 / 1 つぎ (queue + history) /
+        // 2 プロンプト・生成情報.
+        sheetTab: Int,
         sleepLabel: String,
-        onToggleInfoTab: (Boolean) -> Unit,
+        queueEntries: List<QueueEntryView>,
+        historyEntries: List<HistoryEntryView>,
+        shuffleOn: Boolean,
+        /** Player.REPEAT_MODE_OFF / ONE / ALL (0 / 1 / 2). */
+        repeatMode: Int,
+        speed: Float,
+        volumeMax: Int,
+        volumeLevel: Int,
+        crossfadeOn: Boolean,
+        /** The file's embedded jacket (#35) when one was extracted. */
+        artworkBitmap: Bitmap?,
+        /** Parsed LRC lines when the lyrics carry timestamps (#36);
+         *  null renders the lyrics as static text, as before. */
+        lrcLines: List<LrcLine>?,
+        lrcIndex: Int,
         cb: ScreenCallbacks,
     ): View {
         Ui.applyTheme(c)
@@ -584,19 +735,43 @@ object Screens {
         // tab's 264dp — audit N3). It sits slightly larger while playing
         // and settles smaller when paused (Apple Music behavior);
         // MainActivity animates the transition, this sets the resting state.
-        val art = Ui.artwork(c, song.id, 240, Ui.RADIUS_TILE).apply {
-            tag = "artwork"
-            elevation = Ui.dp(c, 12).toFloat()
-            val s = if (isPlaying) 1f else 0.86f
-            scaleX = s
-            scaleY = s
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 240), Ui.dp(c, 240)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = Ui.dp(c, 8)
-                bottomMargin = Ui.dp(c, 24)
-            }
+        // v0.9.0 (#35): when the file carries an embedded jacket, that
+        // real picture replaces the generated color tile here (and in
+        // the media notification, via the MediaItem metadata).
+        val artScale = if (isPlaying) 1f else 0.86f
+        val artParams = LinearLayout.LayoutParams(Ui.dp(c, 240), Ui.dp(c, 240)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = Ui.dp(c, 8)
+            bottomMargin = Ui.dp(c, 24)
         }
-        col.addView(art)
+        if (artworkBitmap != null) {
+            col.addView(ImageView(c).apply {
+                setImageBitmap(artworkBitmap)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                tag = "artwork"
+                elevation = Ui.dp(c, 12).toFloat()
+                scaleX = artScale
+                scaleY = artScale
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(
+                            0, 0, view.width, view.height,
+                            Ui.dp(c, Ui.RADIUS_TILE).toFloat(),
+                        )
+                    }
+                }
+                layoutParams = artParams
+            })
+        } else {
+            col.addView(Ui.artwork(c, song.id, 240, Ui.RADIUS_TILE).apply {
+                tag = "artwork"
+                elevation = Ui.dp(c, 12).toFloat()
+                scaleX = artScale
+                scaleY = artScale
+                layoutParams = artParams
+            })
+        }
 
         // Title (bold) + star, artist-style gray sub line under it.
         val header = LinearLayout(c).apply {
@@ -680,8 +855,12 @@ object Screens {
         })
         col.addView(times)
 
-        // Transport row, Apple Music spacing: prev / big plain play glyph /
-        // next, dark on the plain background (no red circle).
+        // Transport row, Apple Music spacing: shuffle / prev / big plain
+        // play glyph / next / repeat, dark on the plain background (no
+        // red circle). v0.9.0 (#6/#7): shuffle and repeat join the row —
+        // the gap check's placement, in the sheet, so no screen or tab
+        // is added. On = accent color, off = muted, like every mainstream
+        // player; repeat-one additionally carries its "1".
         val transport = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -693,20 +872,99 @@ object Screens {
             ImageView(c).apply {
                 setImageDrawable(SkipDrawable(Ui.TEXT, forward))
                 layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 52), Ui.dp(c, 52)).apply {
-                    if (forward) marginStart = Ui.dp(c, 26) else marginEnd = Ui.dp(c, 26)
+                    if (forward) marginStart = Ui.dp(c, 14) else marginEnd = Ui.dp(c, 14)
                 }
                 setPadding(Ui.dp(c, 9), Ui.dp(c, 9), Ui.dp(c, 9), Ui.dp(c, 9))
                 setOnClickListener { onClick() }
             }
+        fun modeButton(drawable: Drawable, tag: String, onClick: () -> Unit): ImageView =
+            ImageView(c).apply {
+                setImageDrawable(drawable)
+                this.tag = tag
+                contentDescription = tag
+                layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
+                setPadding(Ui.dp(c, 11), Ui.dp(c, 11), Ui.dp(c, 11), Ui.dp(c, 11))
+                setOnClickListener { onClick() }
+            }
+        transport.addView(modeButton(
+            ShuffleDrawable(if (shuffleOn) Ui.ACCENT else Ui.MUTED), "shuffle",
+        ) { cb.onToggleShuffle() })
         transport.addView(skipButton(false) { cb.onPreviousTrack() })
         transport.addView(Ui.text(c, if (isPlaying) "❚❚" else "▶", 46f, Ui.TEXT, bold = true).apply {
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 84), Ui.dp(c, 84))
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 76), Ui.dp(c, 76))
             setOnClickListener { cb.onTogglePlayPause() }
             tag = "playbtn"
         })
         transport.addView(skipButton(true) { cb.onNextTrack() })
+        transport.addView(modeButton(
+            RepeatDrawable(
+                if (repeatMode != 0) Ui.ACCENT else Ui.MUTED,
+                one = repeatMode == 1,
+            ), "repeat",
+        ) { cb.onToggleRepeat() })
         col.addView(transport)
+
+        // Utility row (#4/#5): ±10-second seek and the speed cycle,
+        // quiet text buttons under the transport — the gap check's
+        // "シートの運送行の両脇" idea, given its own line so the
+        // transport keeps its five-button symmetry.
+        val utility = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        fun utilityButton(label: String, onClick: () -> Unit): TextView =
+            Ui.text(c, label, Ui.TYPE_LABEL, Ui.MUTED, bold = true).apply {
+                gravity = Gravity.CENTER
+                minimumHeight = Ui.dp(c, 44)
+                setPadding(Ui.dp(c, 14), 0, Ui.dp(c, 14), 0)
+                setOnClickListener { onClick() }
+            }
+        utility.addView(utilityButton("-10秒") { cb.onSeekBy(-10_000L) })
+        utility.addView(View(c).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+        utility.addView(utilityButton("${Ui.formatSpeed(speed)}×") { cb.onSpeedTap() })
+        utility.addView(View(c).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+        utility.addView(utilityButton("+10秒") { cb.onSeekBy(10_000L) })
+        col.addView(utility)
+
+        // Volume (#41): the media stream's own slider, Apple Music's
+        // Now Playing has one too. It drives STREAM_MUSIC directly, so
+        // it always agrees with the hardware buttons.
+        val volumeRow = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = Ui.dp(c, 2) }
+        }
+        volumeRow.addView(Ui.text(c, "音量", Ui.TYPE_CAPTION, Ui.MUTED).apply {
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 36), ViewGroup.LayoutParams.WRAP_CONTENT)
+        })
+        volumeRow.addView(SeekBar(c).apply {
+            tag = "volumebar"
+            max = volumeMax.coerceAtLeast(1)
+            progress = volumeLevel.coerceIn(0, max)
+            progressTintList = ColorStateList.valueOf(Ui.SCRUB)
+            progressBackgroundTintList = ColorStateList.valueOf(Ui.TRACK)
+            thumb = null
+            splitTrack = false
+            layoutParams = LinearLayout.LayoutParams(0, Ui.dp(c, 40), 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) cb.onVolumeChange(p)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        })
+        col.addView(volumeRow)
 
         // Sleep timer (F7, B): minimal audit N15 moves it directly under
         // the transport — on the old tab screen it sat at the very bottom
@@ -737,24 +995,84 @@ object Screens {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener { onClick() }
             }
-        tabs.addView(segment("歌詞", showLyrics) { onToggleInfoTab(true) })
-        tabs.addView(segment("プロンプト・生成情報", !showLyrics) { onToggleInfoTab(false) })
+        tabs.addView(segment("歌詞", sheetTab == 0) { cb.onSheetTab(0) })
+        tabs.addView(segment("つぎ", sheetTab == 1) { cb.onSheetTab(1) })
+        tabs.addView(segment("プロンプト・生成情報", sheetTab == 2) { cb.onSheetTab(2) })
         col.addView(tabs)
-        val body = if (showLyrics) {
-            // Minimal audit W5/R11: the second half re-explained the edit
-            // button sitting directly below. The state alone remains.
-            song.lyrics.ifEmpty { "歌詞はまだ付いていません。" }
-        } else {
-            // Minimal audit R2: service/model used to appear twice in this
-            // one sheet (under the title AND in this tab). The line under
-            // the title is the canonical one (N6); this tab keeps only
-            // what is unique to it — the prompt and the date made.
-            buildString {
-                append("プロンプト：").append(song.prompt.ifEmpty { "—" }).append("\n")
-                append("作った日：").append(Ui.formatDate(song.createdAtMs))
+        when (sheetTab) {
+            1 -> {
+                // Queue (#13/#14): what plays next, finally visible —
+                // and editable in place (↑/↓ reorder, ✕ remove). The
+                // play history (#23) sits under it in the same segment:
+                // "what played before" is the queue's other half.
+                if (queueEntries.isEmpty()) {
+                    col.addView(Ui.text(c, "キューはまだありません", Ui.TYPE_SUB, Ui.MUTED))
+                } else {
+                    queueEntries.forEachIndexed { i, e ->
+                        col.addView(queueRow(c, i, e, cb))
+                    }
+                }
+                if (historyEntries.isNotEmpty()) {
+                    col.addView(Ui.text(c, "最近聞いた", Ui.TYPE_LABEL, Ui.TEXT, bold = true).apply {
+                        setPadding(0, Ui.dp(c, 18), 0, Ui.dp(c, 4))
+                    })
+                    for (h in historyEntries) {
+                        val row = LinearLayout(c).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(0, Ui.dp(c, 7), 0, Ui.dp(c, 7))
+                            setOnClickListener { cb.onPlaySong(h.songId) }
+                        }
+                        val texts = Ui.column(c).apply {
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        texts.addView(Ui.text(c, h.title, Ui.TYPE_BODY, Ui.TEXT, bold = true))
+                        texts.addView(Ui.text(c, h.dateLabel, Ui.TYPE_CAPTION, Ui.MUTED))
+                        row.addView(texts)
+                        col.addView(row)
+                    }
+                }
+            }
+            2 -> {
+                // Minimal audit R2: service/model used to appear twice in
+                // this one sheet (under the title AND in this tab). The
+                // line under the title is the canonical one (N6); this
+                // tab keeps only what is unique to it — the prompt and
+                // the date made.
+                val body = buildString {
+                    append("プロンプト：").append(song.prompt.ifEmpty { "—" }).append("\n")
+                    append("作った日：").append(Ui.formatDate(song.createdAtMs))
+                }
+                col.addView(Ui.text(c, body, 15f, Ui.TEXT))
+            }
+            else -> {
+                if (lrcLines != null) {
+                    // Timed lyrics (#36): one view per line, the current
+                    // line in full text color + bold, the rest muted.
+                    // MainActivity re-renders the sheet when the current
+                    // line changes and scrolls it into view.
+                    val box = Ui.column(c).apply { tag = "lyricsbox" }
+                    lrcLines.forEachIndexed { i, line ->
+                        box.addView(Ui.text(
+                            c, line.text, Ui.TYPE_SUB,
+                            if (i == lrcIndex) Ui.TEXT else Ui.MUTED,
+                            bold = i == lrcIndex,
+                        ).apply {
+                            setPadding(0, Ui.dp(c, 3), 0, Ui.dp(c, 3))
+                        })
+                    }
+                    col.addView(box)
+                } else {
+                    // Minimal audit W5/R11: the second half re-explained
+                    // the edit button sitting directly below. The state
+                    // alone remains.
+                    col.addView(Ui.text(
+                        c, song.lyrics.ifEmpty { "歌詞はまだ付いていません。" },
+                        15f, Ui.TEXT,
+                    ))
+                }
             }
         }
-        col.addView(Ui.text(c, body, 15f, Ui.TEXT))
 
         // R2-03: 棚の曲にも歌詞・プロンプト（サービス／モデル）を後から
         // 付け直せる導線。setSongText を UI から呼べるようにする。
@@ -776,10 +1094,86 @@ object Screens {
             setOnClickListener { cb.onUnbundleVersion(current) }
         })
 
+        // The library's exit door (#25, v0.9.0): delete the whole song
+        // from the app. It sits with the other management actions, away
+        // from the play flow; the confirmation dialog carries the honest
+        // terms (rows and re-import go away, the real files stay on the
+        // device — see Library.deleteSong).
+        col.addView(Ui.text(c, "この曲を削除", 13f, Ui.ACCENT_TEXT).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
+            setPadding(0, Ui.dp(c, 4), 0, 0)
+            setOnClickListener { cb.onDeleteSong(song) }
+        })
+
+        // Playback settings (#8): toggles that belong to no single song
+        // live at the very bottom of the sheet — the one place that is
+        // already "about playback", so no settings screen is added.
+        col.addView(Ui.text(c, "再生の設定", Ui.TYPE_LABEL, Ui.TEXT, bold = true).apply {
+            setPadding(0, Ui.dp(c, 18), 0, 0)
+        })
+        val fadeRow = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, Ui.dp(c, 6), 0, 0)
+        }
+        val fadeTexts = Ui.column(c).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        fadeTexts.addView(Ui.text(c, "クロスフェード", Ui.TYPE_SUB, Ui.TEXT))
+        fadeTexts.addView(Ui.text(c, "曲の終わりと始まりで音量をフェードします", Ui.TYPE_CAPTION, Ui.MUTED))
+        fadeRow.addView(fadeTexts)
+        fadeRow.addView(Ui.text(
+            c, if (crossfadeOn) "ON" else "OFF", Ui.TYPE_LABEL,
+            if (crossfadeOn) Ui.ACCENT_TEXT else Ui.MUTED, bold = true,
+        ).apply {
+            gravity = Gravity.CENTER
+            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
+            setPadding(Ui.dp(c, 16), 0, Ui.dp(c, 4), 0)
+            setOnClickListener { cb.onCrossfadeToggle() }
+        })
+        col.addView(fadeRow)
+
         // Minimal audit D2/N2: the ambient gradient background (v0.4.0)
         // was pure decoration with no judgment sentence — it does not
         // move into the sheet. The sheet is a plain BG surface.
         return Ui.scroll(c, col)
+    }
+
+    /** One queue row (#13/#14): title block + ↑/↓/✕. The current item
+     *  is bold with a red marker; row buttons keep 44dp+ targets. */
+    private fun queueRow(c: Context, index: Int, e: QueueEntryView, cb: ScreenCallbacks): View {
+        val row = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, Ui.dp(c, 4), 0, Ui.dp(c, 4))
+        }
+        val texts = Ui.column(c).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val titleRow = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
+        if (e.isCurrent) {
+            titleRow.addView(Ui.text(c, "▶ ", Ui.TYPE_BODY, Ui.ACCENT, bold = true))
+        }
+        titleRow.addView(Ui.text(
+            c, e.title, Ui.TYPE_BODY,
+            if (e.isCurrent) Ui.ACCENT_TEXT else Ui.TEXT, bold = true,
+        ))
+        texts.addView(titleRow)
+        if (e.sub.isNotEmpty()) {
+            texts.addView(Ui.text(c, e.sub, Ui.TYPE_CAPTION, Ui.MUTED))
+        }
+        row.addView(texts)
+        fun queueButton(label: String, onClick: () -> Unit): TextView =
+            Ui.text(c, label, Ui.TYPE_BODY, Ui.MUTED, bold = true).apply {
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 44), Ui.dp(c, 48))
+                setOnClickListener { onClick() }
+            }
+        row.addView(queueButton("↑") { cb.onQueueMove(index, -1) })
+        row.addView(queueButton("↓") { cb.onQueueMove(index, +1) })
+        row.addView(queueButton("✕") { cb.onQueueRemove(index) })
+        return row
     }
 
     // ---------- 入れる ----------
@@ -877,8 +1271,145 @@ object Screens {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = Ui.dp(c, 10) })
         card.addView(actions)
+        // The inbox's exit door (#25, v0.9.0): discard this file for
+        // good. Same pattern as the sheet's management links — a quiet
+        // text action under the card's real actions, with the terms in
+        // the host's confirmation dialog.
+        card.addView(Ui.text(c, "破棄する", Ui.TYPE_CAPTION, Ui.ACCENT_TEXT).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
+            setPadding(0, Ui.dp(c, 4), 0, 0)
+            setOnClickListener { cb.onDiscardPending(item) }
+        })
         return card
     }
+}
+
+/**
+ * Shuffle icon (two crossing arrows), drawn with paths like the skip
+ * icons so it renders identically everywhere (v0.9.0, #6).
+ */
+class ShuffleDrawable(private val color: Int) : Drawable() {
+    override fun draw(canvas: Canvas) {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = this@ShuffleDrawable.color
+            style = Paint.Style.STROKE
+            strokeWidth = bounds.width() * 0.085f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        val left = b.left + w * 0.06f
+        val right = b.right - w * 0.06f
+        val topY = b.top + h * 0.30f
+        val botY = b.bottom - h * 0.30f
+        // Two strands crossing in the middle: low->high and high->low.
+        val lowToHigh = Path().apply {
+            moveTo(left, botY)
+            cubicTo(
+                b.left + w * 0.38f, botY,
+                b.left + w * 0.62f, topY,
+                right - w * 0.10f, topY,
+            )
+        }
+        canvas.drawPath(lowToHigh, paint)
+        val highToLow = Path().apply {
+            moveTo(left, topY)
+            cubicTo(
+                b.left + w * 0.38f, topY,
+                b.left + w * 0.62f, botY,
+                right - w * 0.10f, botY,
+            )
+        }
+        canvas.drawPath(highToLow, paint)
+        // Arrowheads at both right ends, pointing right.
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = this@ShuffleDrawable.color
+            style = Paint.Style.FILL
+        }
+        fun arrowhead(cx: Float, cy: Float) {
+            val s = w * 0.13f
+            val p = Path().apply {
+                moveTo(cx - s * 0.4f, cy - s)
+                lineTo(cx + s, cy)
+                lineTo(cx - s * 0.4f, cy + s)
+                close()
+            }
+            canvas.drawPath(p, fill)
+        }
+        arrowhead(right - w * 0.02f, topY)
+        arrowhead(right - w * 0.02f, botY)
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(colorFilter: ColorFilter?) {}
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+/**
+ * Repeat icon (two arcs chasing each other), drawn with paths like the
+ * skip icons (v0.9.0, #7). Repeat-one adds a small "1" in the middle.
+ */
+class RepeatDrawable(private val color: Int, private val one: Boolean) : Drawable() {
+    override fun draw(canvas: Canvas) {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = this@RepeatDrawable.color
+            style = Paint.Style.STROKE
+            strokeWidth = bounds.width() * 0.085f
+            strokeCap = Paint.Cap.ROUND
+        }
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        val oval = RectF(
+            b.left + w * 0.10f, b.top + h * 0.16f,
+            b.right - w * 0.10f, b.bottom - h * 0.16f,
+        )
+        // Top arc (left -> right over the top) and bottom arc (right ->
+        // left under the bottom), each stopping short of a full half so
+        // the arrowheads have somewhere to sit.
+        canvas.drawArc(oval, 195f, 130f, false, paint)
+        canvas.drawArc(oval, 15f, 130f, false, paint)
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = this@RepeatDrawable.color
+            style = Paint.Style.FILL
+        }
+        val s = w * 0.15f
+        // Arrowhead at the top arc's right end, pointing right/down.
+        val topEndX = oval.right - w * 0.02f
+        val topEndY = oval.top + h * 0.10f
+        canvas.drawPath(Path().apply {
+            moveTo(topEndX - s, topEndY - s * 0.5f)
+            lineTo(topEndX + s * 0.45f, topEndY + s * 0.28f)
+            lineTo(topEndX - s * 0.28f, topEndY + s)
+            close()
+        }, fill)
+        // Arrowhead at the bottom arc's left end, pointing left/up.
+        val botEndX = oval.left + w * 0.02f
+        val botEndY = oval.bottom - h * 0.10f
+        canvas.drawPath(Path().apply {
+            moveTo(botEndX + s, botEndY + s * 0.5f)
+            lineTo(botEndX - s * 0.45f, botEndY - s * 0.28f)
+            lineTo(botEndX + s * 0.28f, botEndY - s)
+            close()
+        }, fill)
+        if (one) {
+            val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = this@RepeatDrawable.color
+                textSize = h * 0.36f
+                typeface = Typeface.DEFAULT_BOLD
+                textAlign = Paint.Align.CENTER
+            }
+            val cy = b.exactCenterY() - (text.descent() + text.ascent()) / 2f
+            canvas.drawText("1", b.exactCenterX(), cy, text)
+        }
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(colorFilter: ColorFilter?) {}
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
 /**

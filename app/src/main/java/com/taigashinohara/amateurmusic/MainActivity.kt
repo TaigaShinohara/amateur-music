@@ -18,6 +18,7 @@ import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -37,6 +38,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
+import com.taigashinohara.amateurmusic.data.EmbeddedArtwork
 import com.taigashinohara.amateurmusic.data.Library
 import com.taigashinohara.amateurmusic.data.LibraryStore
 import com.taigashinohara.amateurmusic.data.LibrarySnapshot
@@ -46,13 +48,19 @@ import com.taigashinohara.amateurmusic.data.SampleData
 import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongVersion
 import com.taigashinohara.amateurmusic.playback.FallbackState
+import com.taigashinohara.amateurmusic.playback.Lrc
 import com.taigashinohara.amateurmusic.playback.PlaybackGate
 import com.taigashinohara.amateurmusic.playback.PlaybackRules
 import com.taigashinohara.amateurmusic.playback.PlaybackService
+import com.taigashinohara.amateurmusic.playback.QueueState
 import com.taigashinohara.amateurmusic.playback.SleepTimer
+import com.taigashinohara.amateurmusic.ui.HistoryEntryView
+import com.taigashinohara.amateurmusic.ui.QueueEntryView
 import com.taigashinohara.amateurmusic.ui.ScreenCallbacks
 import com.taigashinohara.amateurmusic.ui.Screens
 import com.taigashinohara.amateurmusic.ui.ShelfFilter
+import com.taigashinohara.amateurmusic.ui.ShelfQuery
+import com.taigashinohara.amateurmusic.ui.ShelfSort
 import com.taigashinohara.amateurmusic.ui.Ui
 import java.io.File
 import java.util.concurrent.ExecutionException
@@ -69,10 +77,28 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     // abolished — the player lives in the mini player's expanded sheet)
     private var sheetOpen = false
     private var filter = ShelfFilter.RECENT
-    private var showLyrics = true
+    /** Player sheet segment: 0 歌詞 / 1 つぎ / 2 生成情報 (v0.9.0). */
+    private var sheetTab = 0
     private var currentVersionId: String? = null
     private var sleepMinutes: Int? = null
     private var lastResumeSaveMs = 0L
+
+    // v0.9.0 (baseline check): search / sort / queue / transport state.
+    private var searchOpen = false
+    private var searchQuery = ""
+    private var sort = ShelfSort.NEWEST
+    private var playbackSpeed = 1.0f
+    /** The play queue as an explicit model (QueueState), mirrored to the
+     *  player with primitive ops and persisted for restart restore. */
+    private val queue = QueueState()
+    private var queueRestored = false
+    /** Embedded jacket bitmaps by version id (#35), extracted on the io
+     *  thread; the color tile stays until one lands. */
+    private val artworkBitmaps = mutableMapOf<String, android.graphics.Bitmap>()
+    private val artworkAttempted = mutableSetOf<String>()
+    /** Last highlighted LRC line, so the polling loop re-renders the
+     *  sheet only when the sung line actually changes (#36). */
+    private var lastLrcIndex = -2
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
@@ -140,6 +166,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             // Clamp: pre-v0.8.0 state could carry tab=2 (old 入れる index).
             tab = savedInstanceState.getInt("tab", 0).coerceIn(0, 1)
             sheetOpen = savedInstanceState.getBoolean("sheetOpen", false)
+            sheetTab = savedInstanceState.getInt("sheetTab", 0).coerceIn(0, 2)
             val mins = savedInstanceState.getInt("sleepMinutes", -1)
             sleepMinutes = if (mins > 0) mins else null
             sleepMinutes?.let { m ->
@@ -150,6 +177,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 mainHandler.postDelayed(sleepRunnable, delay)
             }
         }
+
+        // Persisted view/transport preferences (v0.9.0).
+        sort = ShelfSort.fromName(prefs().getString("shelfSort", null))
+        playbackSpeed = prefs().getFloat("speed", 1.0f)
 
         val root = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
         contentFrame = FrameLayout(this).apply {
@@ -229,6 +260,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         super.onSaveInstanceState(outState)
         outState.putInt("tab", tab)
         outState.putBoolean("sheetOpen", sheetOpen)
+        outState.putInt("sheetTab", sheetTab)
         outState.putInt("sleepMinutes", sleepMinutes ?: -1)
     }
 
@@ -376,10 +408,31 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         miniPlayView = null
         if (song == null) return
         miniPlayer.removeAllViews()
-        val art = Ui.artwork(this, song.id, 42, Ui.RADIUS_TILE).apply {
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 42), Ui.dp(this@MainActivity, 42))
+        // #35: the embedded jacket replaces the color tile here too,
+        // once extraction has landed it in the cache.
+        val miniBitmap = version?.let { artworkBitmaps[it.id] }
+        if (miniBitmap != null) {
+            miniPlayer.addView(android.widget.ImageView(this).apply {
+                setImageBitmap(miniBitmap)
+                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                clipToOutline = true
+                outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(
+                            0, 0, view.width, view.height,
+                            Ui.dp(this@MainActivity, Ui.RADIUS_TILE).toFloat(),
+                        )
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    Ui.dp(this@MainActivity, 42), Ui.dp(this@MainActivity, 42),
+                )
+            })
+        } else {
+            miniPlayer.addView(Ui.artwork(this, song.id, 42, Ui.RADIUS_TILE).apply {
+                layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 42), Ui.dp(this@MainActivity, 42))
+            })
         }
-        miniPlayer.addView(art)
         val texts = Ui.column(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setPadding(Ui.dp(this@MainActivity, 10), 0, Ui.dp(this@MainActivity, 6), 0)
@@ -410,6 +463,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private fun render() {
         val snap = snapshot ?: return
+        // While the user is typing in the search field, the rebuild must
+        // hand focus back to its replacement (see Screens.shelf).
+        val searchHadFocus = searchOpen &&
+            contentFrame.findFocus()?.tag == "searchfield"
         contentFrame.removeAllViews()
         val view = when (tab) {
             0 -> Screens.shelf(
@@ -418,7 +475,26 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 hasPermission = hasAudioPermission(),
                 // R1: resume card and mini player would show the same
                 // song twice on one screen once it is the loaded one.
-                hideResumeCard = snap.resume != null && snap.resume.songId == loadedSongId,
+                // While searching, the card also steps aside: the query
+                // is the screen's one subject then.
+                hideResumeCard = searchQuery.isNotBlank() ||
+                    (snap.resume != null && snap.resume.songId == loadedSongId),
+                searchOpen = searchOpen,
+                searchQuery = searchQuery,
+                searchFocus = searchHadFocus,
+                sort = sort,
+                onSearchToggle = {
+                    searchOpen = !searchOpen
+                    if (!searchOpen) searchQuery = ""
+                    render()
+                },
+                onSearchQuery = { q ->
+                    if (q != searchQuery) {
+                        searchQuery = q
+                        render()
+                    }
+                },
+                onSortTap = { showSortDialog() },
                 onFilter = { filter = it; render() },
                 cb = this,
             )
@@ -455,24 +531,91 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     /** Builds the expanded player sheet's content for the loaded song. */
     private fun renderSheet(snap: LibrarySnapshot) {
         sheetFrame.removeAllViews()
+        val player = activePlayer()
+        val positionMs = player?.currentPosition
+            ?: (snap.resume?.takeIf { it.versionId == currentVersionId }?.positionMs ?: 0L)
+        val current = currentVersionId?.let { snap.version(it) }
+        val song = current?.let { snap.song(it.songId) }?.song
+        // Queue rows (#13): the model order, with the player's current
+        // index marked. The sub line is the version label + duration —
+        // enough to tell versions of different songs apart at a glance.
+        val currentIndex = player?.currentMediaItemIndex ?: -1
+        val queueEntries = queue.ids.mapIndexed { i, versionId ->
+            val v = snap.version(versionId)
+            val owner = v?.let { snap.song(it.songId) }?.song
+            QueueEntryView(
+                versionId = versionId,
+                title = owner?.title ?: v?.fileName ?: versionId,
+                sub = listOf(v?.label ?: "", v?.let { Ui.formatDuration(it.durationMs) } ?: "")
+                    .filter { it.isNotEmpty() }.joinToString(" ・ "),
+                isCurrent = i == currentIndex,
+            )
+        }
+        val historyEntries = snap.history.take(HISTORY_ROWS).mapNotNull { h ->
+            val owner = snap.song(h.songId)?.song ?: return@mapNotNull null
+            HistoryEntryView(
+                songId = h.songId,
+                title = owner.title,
+                dateLabel = Ui.formatDate(h.playedAtMs),
+            )
+        }
+        // Timed lyrics (#36): parsed per render from the song's lyrics;
+        // the current line follows the player's position.
+        val lrcLines = song?.let { Lrc.parse(it.lyrics) }
+        val lrcIndex = lrcLines?.let { Lrc.lineIndexAt(it, positionMs) } ?: -1
+        val lrcIndexChanged = lrcIndex != lastLrcIndex
+        lastLrcIndex = lrcIndex
+        val audioManager = getSystemService(android.media.AudioManager::class.java)
         sheetFrame.addView(
             Screens.playerSheet(
                 this, snap,
                 currentVersionId = currentVersionId,
-                isPlaying = activePlayer()?.isPlaying == true,
+                isPlaying = player?.isPlaying == true,
                 // v0.6.0: the resume position is only shown when it belongs
                 // to the version on screen. Before, any song's player
                 // inherited the resume song's position (the field screenshot
                 // showed the sample song's 0:05 against a 3:53 song), which
                 // made a never-started player look "loaded at 0:05".
-                positionMs = activePlayer()?.currentPosition
-                    ?: (snap.resume?.takeIf { it.versionId == currentVersionId }?.positionMs ?: 0L),
-                showLyrics = showLyrics,
+                positionMs = positionMs,
+                sheetTab = sheetTab,
                 sleepLabel = SleepTimer.label(sleepMinutes),
-                onToggleInfoTab = { showLyrics = it; render() },
+                queueEntries = queueEntries,
+                historyEntries = historyEntries,
+                shuffleOn = player?.shuffleModeEnabled == true,
+                repeatMode = player?.repeatMode ?: Player.REPEAT_MODE_OFF,
+                speed = playbackSpeed,
+                volumeMax = audioManager?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0,
+                volumeLevel = audioManager?.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0,
+                crossfadeOn = prefs().getBoolean("crossfade", false),
+                artworkBitmap = currentVersionId?.let { artworkBitmaps[it] },
+                lrcLines = lrcLines,
+                lrcIndex = lrcIndex,
                 cb = this,
             )
         )
+        // Keep the sung LRC line in view — but only when the line
+        // actually changed, so the sheet's 500ms refresh never fights
+        // the user's own scrolling through the lyrics.
+        if (sheetTab == 0 && lrcLines != null && lrcIndex > 0 && lrcIndexChanged) {
+            scrollLyricsToLine(lrcIndex)
+        }
+    }
+
+    /** Scrolls the sheet so LRC line [index] is visible (#36). The sheet
+     *  is a ScrollView whose single child is the content column; the
+     *  lyrics box is found by tag and the target is the line's top. */
+    private fun scrollLyricsToLine(index: Int) {
+        val box = sheetFrame.findViewWithTag<ViewGroup>("lyricsbox") ?: return
+        val line = box.getChildAt(index) ?: return
+        val scroll = sheetFrame.getChildAt(0) as? ScrollView ?: return
+        // The line's Y inside the scrolled content: walk up the parents.
+        var y = 0
+        var v: View? = line
+        while (v != null && v !== scroll.getChildAt(0)) {
+            y += v.top
+            v = v.parent as? View
+        }
+        scroll.post { scroll.smoothScrollTo(0, (y - Ui.dp(this, 120)).coerceAtLeast(0)) }
     }
 
     /** Opens the player sheet (mini player tap). Only meaningful while a
@@ -600,6 +743,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 // A play request queued while connecting runs NOW — this
                 // is the step whose absence made taps evaporate in v0.5.0.
                 applyGateActions(gate.onConnected())
+                // #16: with nothing queued to play, bring the persisted
+                // queue back (paused) so a restart keeps its context.
+                restoreQueueIfNeeded()
                 render()
             }, MoreExecutors.directExecutor())
             mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
@@ -726,10 +872,31 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             mediaItem?.mediaId?.let { mediaId ->
                 currentVersionId = mediaId
-                snapshot?.version(mediaId)?.let { loadedSongId = it.songId }
+                snapshot?.version(mediaId)?.let { version ->
+                    loadedSongId = version.songId
+                    // History (#23): a transition into a song is a play.
+                    // (The initial play is recorded in executePlaySong;
+                    // Library collapses consecutive same-song entries.)
+                    if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                        io.execute {
+                            library.recordPlay(
+                                version.songId, version.id, System.currentTimeMillis(),
+                            )
+                        }
+                    }
+                    ensureArtwork(version.id)
+                }
             }
+            syncQueueFromPlayer()
+            lastLrcIndex = -2 // new song: recompute the sung line
             updateWidgetTitle()
             render()
+        }
+
+        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+            // Queue edits (ours, or a lock-screen skip changing the
+            // timeline) keep the model and the persisted copy in step.
+            syncQueueFromPlayer()
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -773,6 +940,20 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         io.execute {
             val version = snapshot?.let { chosenVersion(it, songId) }
             val playable = version != null && isUriPlayable(version.uri)
+            // #35: pull the jacket now (io thread) so the media item
+            // built for this play already carries it into the
+            // notification; the bitmap also feeds the sheet / mini tile.
+            if (version != null) {
+                val bmp = EmbeddedArtwork.bitmap(
+                    EmbeddedArtwork.extract(this, version.id, version.uri)
+                )
+                if (bmp != null) {
+                    mainHandler.post {
+                        artworkBitmaps[version.id] = bmp
+                        artworkAttempted += version.id
+                    }
+                }
+            }
             mainHandler.post {
                 // A newer tap supersedes this request.
                 if (destroyed || lastPlayRequestSongId != songId) return@post
@@ -831,15 +1012,19 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             applyGateActions(gate.requestPlay(songId))
             return
         }
-        // Playlist = shelf order, one current version per song, so the lock
-        // screen "next" walks the shelf (FLOW_v1). Items and the start
-        // index are built in a single pass so they can never drift apart
-        // (the old code counted the index over all songs but the items
-        // over only the ones that built successfully).
+        // Playlist = the list the user is looking at (baseline check
+        // §2-B, fixed in v0.9.0): ShelfQuery's visible list — filter,
+        // search and sort applied — one chosen version per song. Through
+        // v0.8.0 the queue always walked the WHOLE shelf, so playing
+        // from ★だけ still advanced into unstarred songs. Items and the
+        // start index are built in a single pass so they can never drift
+        // apart (the old code counted the index over all songs but the
+        // items over only the ones that built successfully).
+        val visible = ShelfQuery.visible(snap, filter, searchQuery, sort)
         val items = mutableListOf<MediaItem>()
         var startIndex = -1
         var startPos = 0L
-        for (swv in snap.songs) {
+        for (swv in visible) {
             val chosen = chosenVersion(snap, swv.song.id) ?: continue
             val item = mediaItem(chosen.id) ?: continue
             if (swv.song.id == songId) {
@@ -852,12 +1037,78 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         if (items.isEmpty() || startIndex < 0) return
         loadedSongId = songId
         c.setMediaItems(items, startIndex, startPos)
+        c.setPlaybackSpeed(playbackSpeed)
         c.prepare()
         c.play()
-        io.execute { library.setHeard(songId) }
+        // The queue model takes the same ids in the same order, and is
+        // persisted so a restart can restore it (#16).
+        queue.setAll(items.map { it.mediaId })
+        persistQueue()
+        val startedVersion = currentVersionId
+        io.execute {
+            library.setHeard(songId)
+            if (startedVersion != null) {
+                library.recordPlay(songId, startedVersion, System.currentTimeMillis())
+            }
+        }
         updateWidgetTitle(songId)
         render()
         armStartWatchdog()
+    }
+
+    /** Persists the queue model + current index for the restart
+     *  restore (#16). The position itself already lives in the resume
+     *  point, so the restore reuses it. */
+    private fun persistQueue() {
+        val index = activePlayer()?.currentMediaItemIndex ?: 0
+        prefs().edit()
+            .putString("queueIds", queue.serialize())
+            .putInt("queueIndex", index)
+            .apply()
+    }
+
+    /** Mirrors the player's timeline into the queue model (the timeline
+     *  is the truth after transitions and external edits, e.g. lock
+     *  screen skips), then persists it. */
+    private fun syncQueueFromPlayer() {
+        val p = activePlayer() ?: return
+        if (p.mediaItemCount == 0) return
+        val ids = (0 until p.mediaItemCount).map { p.getMediaItemAt(it).mediaId }
+        if (ids != queue.ids) {
+            queue.setAll(ids)
+        }
+        persistQueue()
+    }
+
+    /**
+     * Restart restore (#16): after the controller connects, if nothing
+     * was asked to play and the player is empty, reload the persisted
+     * queue — paused, at the saved index and (via the resume point) the
+     * saved position. Runs once per activity; a play request that raced
+     * the connection always wins over the restore.
+     */
+    private fun restoreQueueIfNeeded() {
+        if (queueRestored) return
+        queueRestored = true
+        val c = controller ?: return
+        if (c.mediaItemCount > 0) return
+        val snap = snapshot ?: return
+        val saved = QueueState.deserialize(prefs().getString("queueIds", null))
+            .filter { snap.version(it) != null }
+        if (saved.isEmpty()) return
+        val index = prefs().getInt("queueIndex", 0).coerceIn(0, saved.lastIndex)
+        val items = saved.mapNotNull { mediaItem(it) }
+        if (items.isEmpty()) return
+        val startVersionId = saved[index]
+        val startPos = snap.resume?.takeIf { it.versionId == startVersionId }?.positionMs ?: 0L
+        queue.setAll(saved)
+        currentVersionId = startVersionId
+        loadedSongId = snap.version(startVersionId)?.songId
+        c.setMediaItems(items, index, startPos)
+        c.setPlaybackSpeed(playbackSpeed)
+        c.prepare()
+        c.playWhenReady = false
+        render()
     }
 
     /**
@@ -958,13 +1209,46 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         val snap = snapshot ?: return null
         val v = snap.version(versionId) ?: return null
         val song = snap.song(v.songId)?.song
+        // #35: the embedded jacket rides in the metadata — this is what
+        // puts a picture on the media notification and the lock screen.
+        // Disk-cache bytes only here (extraction happens on the io
+        // thread in requestPlaySong / ensureArtwork).
+        val artwork = EmbeddedArtwork.cachedBytes(this, versionId)
+        val metadata = MediaMetadata.Builder()
+            .setTitle(song?.title ?: v.fileName)
+            .apply {
+                if (artwork != null) {
+                    setArtworkData(artwork, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                }
+            }
+            .build()
         return MediaItem.Builder()
             .setMediaId(v.id)
             .setUri(v.uri)
-            .setMediaMetadata(
-                MediaMetadata.Builder().setTitle(song?.title ?: v.fileName).build()
-            )
+            .setMediaMetadata(metadata)
             .build()
+    }
+
+    /**
+     * Extracts the embedded jacket for [versionId] on the io thread
+     * (once per version per activity) and re-renders when one lands, so
+     * the sheet / mini player swap the color tile for the real picture.
+     */
+    private fun ensureArtwork(versionId: String) {
+        if (artworkBitmaps.containsKey(versionId) || versionId in artworkAttempted) return
+        artworkAttempted += versionId
+        val version = snapshot?.version(versionId) ?: return
+        io.execute {
+            val bmp = EmbeddedArtwork.bitmap(
+                EmbeddedArtwork.extract(this, versionId, version.uri)
+            )
+            if (bmp != null) {
+                mainHandler.post {
+                    artworkBitmaps[versionId] = bmp
+                    if (!destroyed) render()
+                }
+            }
+        }
     }
 
     override fun onPlaySong(songId: String) {
@@ -1035,6 +1319,206 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         } catch (_: Exception) {
             // No live player (e.g. JVM tests): nothing to skip.
         }
+    }
+
+    // --- v0.9.0 transport additions (#4/#5/#6/#7/#8/#41) ---------------
+
+    override fun onToggleShuffle() {
+        val p = activePlayer() ?: return
+        p.shuffleModeEnabled = !p.shuffleModeEnabled
+        render()
+    }
+
+    override fun onToggleRepeat() {
+        val p = activePlayer() ?: return
+        // OFF -> ALL -> ONE -> OFF, the mainstream cycle; the sheet's
+        // repeat icon shows the "1" while ONE is active.
+        p.repeatMode = when (p.repeatMode) {
+            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
+        }
+        render()
+    }
+
+    override fun onSeekBy(deltaMs: Long) {
+        val p = activePlayer() ?: return
+        p.seekTo(PlaybackRules.seekTarget(p.currentPosition, deltaMs, p.duration))
+        render()
+    }
+
+    override fun onSpeedTap() {
+        val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+        val next = speeds.firstOrNull { it > playbackSpeed + 0.001f } ?: speeds.first()
+        playbackSpeed = next
+        prefs().edit().putFloat("speed", next).apply()
+        activePlayer()?.setPlaybackSpeed(next)
+        render()
+    }
+
+    override fun onVolumeChange(level: Int) {
+        getSystemService(android.media.AudioManager::class.java)
+            ?.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, level, 0)
+    }
+
+    override fun onSheetTab(index: Int) {
+        sheetTab = index
+        render()
+    }
+
+    override fun onCrossfadeToggle() {
+        val now = !prefs().getBoolean("crossfade", false)
+        prefs().edit().putBoolean("crossfade", now).apply()
+        render()
+    }
+
+    // --- v0.9.0 queue editing (#13/#14/#15) -----------------------------
+
+    override fun onQueueMove(index: Int, delta: Int) {
+        val p = activePlayer() ?: return
+        val edit = queue.move(index, delta)
+        if (edit is QueueState.Edit.Move) {
+            p.moveMediaItem(edit.from, edit.to)
+        }
+        persistQueue()
+        render()
+    }
+
+    override fun onQueueRemove(index: Int) {
+        val p = activePlayer() ?: return
+        val wasCurrent = p.currentMediaItemIndex == index
+        queue.removeAt(index)
+        p.removeMediaItem(index)
+        if (p.mediaItemCount == 0) {
+            currentVersionId = null
+            loadedSongId = null
+            sheetOpen = false
+        } else if (wasCurrent) {
+            currentVersionId = p.currentMediaItem?.mediaId
+            snapshot?.version(currentVersionId ?: "")?.let { loadedSongId = it.songId }
+        }
+        persistQueue()
+        render()
+    }
+
+    /**
+     * 次に再生 / あとで再生 (#15). Placement decision (also recorded in
+     * the delivery notes): the shelf row's LONG-PRESS menu. Rationale —
+     * the minimal audit removed every always-visible element that was
+     * not the shelf's one job (find and play); per-row buttons would
+     * re-add two controls to every row, while long-press is an existing
+     * pattern in this app (the resume-point save) and this action is
+     * rare and deliberate by nature. Tapping a row still plays at once.
+     */
+    override fun onSongLongPress(songId: String) {
+        val snap = snapshot ?: return
+        val song = snap.song(songId)?.song ?: return
+        AlertDialog.Builder(this)
+            .setTitle(song.title)
+            .setItems(arrayOf("次に再生", "あとで再生")) { _, which ->
+                insertIntoQueue(songId, next = which == 0)
+            }
+            .show()
+    }
+
+    private fun insertIntoQueue(songId: String, next: Boolean) {
+        val snap = snapshot ?: return
+        val version = chosenVersion(snap, songId) ?: return
+        val p = activePlayer()
+        if (p == null || p.mediaItemCount == 0) {
+            // No queue to insert into: "play next" degrades to playing
+            // the song (its visible-list queue starts from it).
+            onPlaySong(songId)
+            return
+        }
+        val edit = if (next) {
+            queue.insertNext(version.id, p.currentMediaItemIndex)
+        } else {
+            queue.appendLater(version.id)
+        }
+        when (edit) {
+            is QueueState.Edit.Insert -> {
+                val item = mediaItem(version.id) ?: return
+                p.addMediaItem(edit.index, item)
+            }
+            is QueueState.Edit.Move -> p.moveMediaItem(edit.from, edit.to)
+            else -> Unit // None: already queued next / is the current song
+        }
+        persistQueue()
+        Toast.makeText(
+            this,
+            if (next) "次に再生します" else "あとで再生に入れました",
+            Toast.LENGTH_SHORT,
+        ).show()
+        render()
+    }
+
+    // --- v0.9.0 delete / discard (#25) ----------------------------------
+
+    override fun onDeleteSong(song: Song) {
+        AlertDialog.Builder(this)
+            .setTitle("この曲を削除しますか？")
+            .setMessage(
+                "「${song.title}」をアプリから外します。\n" +
+                    "ファイルは端末に残りますが、このアプリでは二度と取り込みません。\n" +
+                    "（安全のため、実ファイルの削除は行いません）"
+            )
+            .setPositiveButton("削除する") { _, _ ->
+                val wasLoaded = loadedSongId == song.id
+                if (wasLoaded) {
+                    activePlayer()?.let {
+                        it.stop()
+                        it.clearMediaItems()
+                    }
+                    queue.setAll(emptyList())
+                    persistQueue()
+                    currentVersionId = null
+                    loadedSongId = null
+                    sheetOpen = false
+                }
+                io.execute {
+                    library.deleteSong(song.id)
+                    mainHandler.post { if (!destroyed) refresh() }
+                }
+            }
+            .setNegativeButton("やめる", null)
+            .show()
+    }
+
+    override fun onDiscardPending(item: PendingItem) {
+        AlertDialog.Builder(this)
+            .setTitle("このファイルを破棄しますか？")
+            .setMessage(
+                "「${item.fileName}」をアプリから外します。\n" +
+                    "ファイルは端末に残りますが、このアプリでは二度と取り込みません。\n" +
+                    "（安全のため、実ファイルの削除は行いません）"
+            )
+            .setPositiveButton("破棄する") { _, _ ->
+                io.execute {
+                    library.discardPending(item.id)
+                    mainHandler.post { if (!destroyed) refresh() }
+                }
+            }
+            .setNegativeButton("やめる", null)
+            .show()
+    }
+
+    /** Sort picker (#20): a single-choice dialog from the shelf's sort
+     *  row; the choice persists by enum name. */
+    private fun showSortDialog() {
+        val sorts = ShelfSort.entries
+        AlertDialog.Builder(this)
+            .setTitle("並び替え")
+            .setSingleChoiceItems(
+                sorts.map { it.label }.toTypedArray(),
+                sorts.indexOf(sort),
+            ) { dialog, which ->
+                sort = sorts[which]
+                prefs().edit().putString("shelfSort", sort.name).apply()
+                dialog.dismiss()
+                render()
+            }
+            .show()
     }
 
     override fun onSelectVersion(versionId: String) {
@@ -1191,6 +1675,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             setText(value)
             minLines = lines
         }
+        // #24 (v0.9.0): the title joins this dialog — renaming was the
+        // one metadata edit with no home before. It goes through
+        // Library.renameSong (baseKey stays, so bundling is untouched).
+        val title = field("曲名", song.title, 1)
         val lyrics = field("歌詞", song.lyrics, 3)
         val prompt = field("プロンプト", song.prompt, 2)
         val service = field("サービス（例：Suno）", song.service, 1)
@@ -1198,16 +1686,18 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(Ui.dp(this@MainActivity, 16), 0, Ui.dp(this@MainActivity, 16), 0)
+            addView(title)
             addView(lyrics)
             addView(prompt)
             addView(service)
             addView(model)
         }
         AlertDialog.Builder(this)
-            .setTitle("歌詞・プロンプトを編集")
+            .setTitle("曲名・歌詞・プロンプトを編集")
             .setView(box)
             .setPositiveButton("保存") { _, _ ->
                 io.execute {
+                    library.renameSong(song.id, title.text.toString())
                     library.setSongText(
                         song.id,
                         lyrics.text.toString(),
@@ -1287,6 +1777,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         /** Log tag for connection diagnostics (v0.7.0): every connection
          *  failure lands here with its full exception. */
         const val TAG = "AmateurPlayback"
+
+        /** Play-history rows shown in the sheet's つぎ segment (#23). */
+        const val HISTORY_ROWS = 10
 
         // Bar geometry shared by the tab bar, the mini player and the
         // content insets, so the three can never drift into overlap.
