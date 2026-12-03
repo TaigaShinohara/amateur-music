@@ -30,18 +30,30 @@
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <!-- Media3's SessionToken(Context, ComponentName) resolves the
-                     service by querying the PackageManager for THIS action
-                     (androidx.media3.session.MediaSessionService). The old
-                     androidx.media (Media2) string shipped through v0.6.0
-                     made the token constructor throw IllegalArgumentException
-                     ("Failed to resolve SessionToken ... Manifest doesn't
-                     declare one of either MediaSessionService ..."), so every
-                     MediaController connection failed before it started and
-                     no song could ever play on a real device. -->
-                <action android:name="androidx.media3.session.MediaSessionService" />
+                     service by querying the PackageManager for one of the
+                     Media3 service actions. The old androidx.media (Media2)
+                     string shipped through v0.6.0 made the token constructor
+                     throw IllegalArgumentException ("Failed to resolve
+                     SessionToken ... Manifest doesn't declare one of either
+                     MediaSessionService ..."), so every MediaController
+                     connection failed before it started and no song could
+                     ever play on a real device.
+                     Since v0.9.0 the service is a MediaLibraryService
+                     (Android Auto browsing, baseline check #39), so the
+                     declared action is the library one; the token now
+                     resolves as TYPE_LIBRARY_SERVICE, and ordinary
+                     MediaControllers connect to the library session
+                     exactly as they did to the plain session. -->
+                <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="android.media.session.MediaButtonReceiver" />
             </intent-filter>
         </service>
+
+        <!-- Android Auto: the app provides a media browser (see
+             PlaybackService / LibraryTree). -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
 
         <receiver
             android:name=".PlayerWidgetProvider"

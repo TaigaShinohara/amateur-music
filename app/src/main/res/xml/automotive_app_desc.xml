@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android Auto declaration (baseline check #39): this app exposes a
+     media browser (PlaybackService as a MediaLibraryService). -->
+<automotiveApp>
+    <uses name="media" />
+</automotiveApp>

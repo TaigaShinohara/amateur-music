@@ -37,7 +37,11 @@ class SessionTokenResolutionTest {
             context,
             ComponentName(context, PlaybackService::class.java),
         )
-        assertEquals(SessionToken.TYPE_SESSION_SERVICE, token.type)
+        // Since v0.9.0 the service is a MediaLibraryService (Android
+        // Auto), so the token resolves as a library service. A plain
+        // MediaController still connects to it — a library session is
+        // a session — which the app's playback funnel relies on.
+        assertEquals(SessionToken.TYPE_LIBRARY_SERVICE, token.type)
         assertEquals(context.packageName, token.packageName)
         assertEquals(
             PlaybackService::class.java.name,

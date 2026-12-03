@@ -1,20 +1,212 @@
 package com.taigashinohara.amateurmusic.playback
 
+import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaLibraryService
+import androidx.media3.session.MediaLibraryService.LibraryParams
 import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
+import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import com.taigashinohara.amateurmusic.data.Library
+import com.taigashinohara.amateurmusic.data.LibraryStore
 
 /**
- * Background playback through a MediaSession: lock-screen / earphone controls
- * and the media notification all come from this session (SPEC_v1 合格ライン).
+ * Background playback through a media session: lock-screen / earphone
+ * controls and the media notification all come from this session
+ * (SPEC_v1 合格ライン).
+ *
+ * Since v0.9.0 (baseline check #39) this is a MediaLibraryService, not
+ * just a MediaSessionService: the same session now also serves the
+ * browsable tree Android Auto needs (see [LibraryTree]). Ordinary
+ * controllers (the app's own mini player / sheet) connect exactly as
+ * before — a library session is a session.
  */
-class PlaybackService : MediaSessionService() {
+class PlaybackService : MediaLibraryService() {
 
     private var player: ExoPlayer? = null
-    private var session: MediaSession? = null
+    private var session: MediaLibrarySession? = null
+
+    // ---- crossfade (#8): a fade-through at track boundaries ----
+    // A true overlap crossfade needs two live players; with one playlist
+    // player the honest equivalent is: fade the ending track out over
+    // its last seconds, fade the next one in. Driven by a light poll on
+    // the service's player; the on/off switch lives in the app's prefs
+    // (the sheet's 再生の設定), read live so no rebinding is needed.
+    private val fadeHandler = Handler(Looper.getMainLooper())
+    private var fadeStep: Runnable? = null
+    private var fadeOutStartedForIndex = -1
+
+    private val crossfadePoll = object : Runnable {
+        override fun run() {
+            tickCrossfade()
+            fadeHandler.postDelayed(this, CROSSFADE_POLL_MS)
+        }
+    }
+
+    private val fadeListener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            fadeOutStartedForIndex = -1
+            val p = player ?: return
+            if (crossfadeEnabled() && p.mediaItemCount > 0) {
+                startFade(0f, 1f, CROSSFADE_MS)
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (!isPlaying) {
+                // A pause must never leave the volume faded down: the
+                // next play would start silent.
+                cancelFade()
+                player?.volume = 1f
+            }
+        }
+    }
+
+    private fun crossfadeEnabled(): Boolean =
+        getSharedPreferences("amateur", Context.MODE_PRIVATE)
+            .getBoolean("crossfade", false)
+
+    private fun tickCrossfade() {
+        val p = player ?: return
+        if (!crossfadeEnabled()) {
+            if (fadeStep == null && p.volume != 1f) p.volume = 1f
+            return
+        }
+        if (!p.isPlaying || !p.hasNextMediaItem() ||
+            p.repeatMode == Player.REPEAT_MODE_ONE
+        ) {
+            return
+        }
+        val duration = p.duration
+        if (duration <= 0) return
+        val remaining = duration - p.currentPosition
+        if (remaining in 1..CROSSFADE_MS &&
+            fadeOutStartedForIndex != p.currentMediaItemIndex
+        ) {
+            fadeOutStartedForIndex = p.currentMediaItemIndex
+            startFade(p.volume, 0f, remaining)
+        }
+    }
+
+    private fun startFade(from: Float, to: Float, durationMs: Long) {
+        cancelFade()
+        val p = player ?: return
+        p.volume = from
+        if (durationMs <= 0) {
+            p.volume = to
+            return
+        }
+        val steps = (durationMs / CROSSFADE_STEP_MS).toInt().coerceAtLeast(1)
+        var step = 0
+        val runnable = object : Runnable {
+            override fun run() {
+                val pl = player ?: return
+                step++
+                val t = step.toFloat() / steps
+                pl.volume = from + (to - from) * t.coerceAtMost(1f)
+                if (step < steps) {
+                    fadeHandler.postDelayed(this, CROSSFADE_STEP_MS)
+                } else {
+                    fadeStep = null
+                }
+            }
+        }
+        fadeStep = runnable
+        fadeHandler.postDelayed(runnable, CROSSFADE_STEP_MS)
+    }
+
+    private fun cancelFade() {
+        fadeStep?.let { fadeHandler.removeCallbacks(it) }
+        fadeStep = null
+    }
+
+    // ---- Android Auto library tree (#39) ----
+
+    /** A fresh snapshot per call: the store is one small JSON file, and
+     *  reading it at request time means the car always sees the library
+     *  as the phone last wrote it (no stale in-service copy). */
+    private fun freshSnapshot() = Library(LibraryStore.create(this)).snapshot()
+
+    private val libraryCallback = object : MediaLibrarySession.Callback {
+        override fun onGetLibraryRoot(
+            session: MediaLibrarySession,
+            controller: MediaSession.ControllerInfo,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<MediaItem>> =
+            Futures.immediateFuture(LibraryResult.ofItem(LibraryTree.rootItem(), params))
+
+        override fun onGetChildren(
+            session: MediaLibrarySession,
+            controller: MediaSession.ControllerInfo,
+            parentId: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?,
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            val all = LibraryTree.children(parentId, freshSnapshot())
+                ?: return Futures.immediateFuture(
+                    LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
+                )
+            val from = (page * pageSize).coerceIn(0, all.size)
+            val to = (from + pageSize).coerceIn(from, all.size)
+            return Futures.immediateFuture(
+                LibraryResult.ofItemList(ImmutableList.copyOf(all.subList(from, to)), params)
+            )
+        }
+
+        override fun onGetItem(
+            session: MediaLibrarySession,
+            controller: MediaSession.ControllerInfo,
+            mediaId: String,
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            val item = LibraryTree.item(mediaId, freshSnapshot())
+                ?: return Futures.immediateFuture(
+                    LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
+                )
+            return Futures.immediateFuture(LibraryResult.ofItem(item, null))
+        }
+
+        override fun onSetMediaItems(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: List<MediaItem>,
+            startIndex: Int,
+            startPositionMs: Long,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            // Controllers like Auto send ids without URIs; resolve each
+            // one against the library so playback can actually start.
+            val snap = freshSnapshot()
+            val resolved = mediaItems.map { item ->
+                if (item.localConfiguration != null) item
+                else LibraryTree.item(item.mediaId, snap) ?: item
+            }
+            return Futures.immediateFuture(
+                MediaSession.MediaItemsWithStartPosition(resolved, startIndex, startPositionMs)
+            )
+        }
+
+        override fun onAddMediaItems(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: List<MediaItem>,
+        ): ListenableFuture<List<MediaItem>> {
+            val snap = freshSnapshot()
+            val resolved = mediaItems.map { item ->
+                if (item.localConfiguration != null) item
+                else LibraryTree.item(item.mediaId, snap) ?: item
+            }
+            return Futures.immediateFuture(resolved)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -35,10 +227,14 @@ class PlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
         player = p
-        session = MediaSession.Builder(this, p).build()
+        p.addListener(fadeListener)
+        session = MediaLibrarySession.Builder(this, p, libraryCallback).build()
+        fadeHandler.post(crossfadePoll)
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
+    override fun onGetSession(
+        controllerInfo: MediaSession.ControllerInfo,
+    ): MediaLibrarySession? = session
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val p = player
@@ -48,6 +244,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        fadeHandler.removeCallbacksAndMessages(null)
         session?.run {
             player.release()
             release()
@@ -55,5 +252,12 @@ class PlaybackService : MediaSessionService() {
         session = null
         player = null
         super.onDestroy()
+    }
+
+    companion object {
+        /** Fade length at track boundaries when crossfade is on. */
+        const val CROSSFADE_MS = 3_000L
+        private const val CROSSFADE_STEP_MS = 100L
+        private const val CROSSFADE_POLL_MS = 200L
     }
 }
