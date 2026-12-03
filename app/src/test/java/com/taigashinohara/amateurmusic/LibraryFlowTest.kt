@@ -3,7 +3,10 @@ package com.taigashinohara.amateurmusic
 import com.taigashinohara.amateurmusic.data.Bundler
 import com.taigashinohara.amateurmusic.data.Library
 import com.taigashinohara.amateurmusic.data.LibraryStore
+import com.taigashinohara.amateurmusic.data.PendingItem
 import com.taigashinohara.amateurmusic.data.ScannedFile
+import com.taigashinohara.amateurmusic.data.Song
+import com.taigashinohara.amateurmusic.data.SongVersion
 import com.taigashinohara.amateurmusic.playback.SleepTimer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -171,6 +174,37 @@ class LibraryFlowTest {
     }
 
     @Test
+    fun samplesRetireOnceARealSongArrives() {
+        // F16 (minimal audit): stand-ins carrying the real sample ids —
+        // the retirement contract is keyed on SampleData's id prefixes.
+        library.addSongWithVersion(
+            Song("song-sample-ame", "サンプル曲", "サンプル曲", 1_000),
+            SongVersion("ver-sample-ame-1", "song-sample-ame", "v1", "file:///sample.wav", "sample.wav", 10_000),
+        )
+        library.addPending(PendingItem("pen-sample-yoru", "file:///night.wav", "night.wav", 10_000, 2_000))
+        library.saveResume("song-sample-ame", "ver-sample-ame-1", 5_000)
+
+        // Samples alone: nothing retires (the first run must stay full).
+        assertFalse(library.retireSamplesIfRealSongsExist())
+        assertEquals(1, library.snapshot().songs.size)
+        assertEquals(1, library.snapshot().pending.size)
+
+        // A real song arrives: samples leave the shelf, the inbox and
+        // the resume point; the real song is untouched.
+        library.importScanned(
+            listOf(ScannedFile("uri://real", "Real Song.mp3", null, 60_000, 3_000))
+        )
+        assertTrue(library.retireSamplesIfRealSongsExist())
+        val snap = library.snapshot()
+        assertEquals(1, snap.songs.size)
+        assertEquals("Real Song", snap.songs.first().song.title)
+        assertTrue(snap.pending.isEmpty())
+        assertEquals(null, snap.resume)
+        // Idempotent: a second pass changes nothing.
+        assertFalse(library.retireSamplesIfRealSongsExist())
+    }
+
+    @Test
     fun setSongTextOnShelvedSongSticks() {
         // R2-03: a song already on the shelf can gain lyrics/prompt and
         // generation info after the fact.
@@ -210,5 +244,14 @@ class LibraryFlowTest {
         assertTrue(SleepTimer.isDue(2_000_000L, 1_900_000L))
         assertFalse(SleepTimer.isDue(1_000_000L, 1_900_000L))
         assertEquals(listOf(15, 30, 60), SleepTimer.OPTIONS_MINUTES)
+    }
+
+    @Test
+    fun sleepTimerLabelCarriesNoOperationHint() {
+        // Minimal audit W4/R10: the set-state label is the state alone;
+        // the old （タップで変更） re-explanation is gone.
+        assertEquals("スリープタイマー", SleepTimer.label(null))
+        assertEquals("あと15分で止まる", SleepTimer.label(15))
+        assertEquals("あと60分で止まる", SleepTimer.label(60))
     }
 }
