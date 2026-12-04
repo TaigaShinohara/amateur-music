@@ -227,7 +227,13 @@ object Ui {
             // DR-03: visual height stays compact, the touch target is 48dp.
             minimumHeight = dp(c, 48)
             gravity = Gravity.CENTER
-            setOnClickListener { onClick() }
+            // OP-04/OP-05: a chip answers its press (ripple in its own
+            // pill silhouette) and its selection lands with a tick.
+            Motion.pressable(this, RADIUS_PILL, onAccent = selected)
+            setOnClickListener { v ->
+                Motion.haptic(v, Motion.Haptic.TICK)
+                onClick()
+            }
         }
 
     /**
@@ -289,6 +295,10 @@ object Ui {
             background = card(c, RADIUS_PILL, ACCENT)
             setPadding(dp(c, 18), dp(c, 6), dp(c, 18), dp(c, 6))
             minimumHeight = dp(c, 48) // DR-03 touch target
+            // OP-04: the custom background had cost the button its
+            // platform press state; the shared foreground ripple
+            // restores the answer (light ripple on the red fill).
+            Motion.pressable(this, RADIUS_PILL, onAccent = true)
             setOnClickListener { onClick() }
         }
 
@@ -302,6 +312,7 @@ object Ui {
             background = card(c, RADIUS_PILL, CHIP)
             setPadding(dp(c, 18), dp(c, 6), dp(c, 18), dp(c, 6))
             minimumHeight = dp(c, 48) // DR-03 touch target
+            Motion.pressable(this, RADIUS_PILL)
             setOnClickListener { onClick() }
         }
 
@@ -351,6 +362,9 @@ object Screens {
         searchOpen: Boolean = false,
         searchQuery: String = "",
         searchFocus: Boolean = false,
+        /** OP-07: cursor position to restore in the rebuilt field
+         *  (-1 = end of text, the pre-fix behavior). */
+        searchSelection: Int = -1,
         sort: ShelfSort = ShelfSort.NEWEST,
         onSearchToggle: () -> Unit = {},
         onSearchQuery: (String) -> Unit = {},
@@ -378,6 +392,7 @@ object Screens {
             gravity = Gravity.CENTER
             // DR-03: a full 48dp square touch target for the gear.
             layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
+            Motion.pressable(this, -1)
             setOnClickListener { cb.onPermissionSettings() }
         })
         col.addView(gearRow)
@@ -446,6 +461,9 @@ object Screens {
                 gravity = Gravity.CENTER_VERTICAL
                 background = Ui.card(c, Ui.RADIUS_CARD, Ui.SURFACE)
                 setPadding(Ui.dp(c, 16), Ui.dp(c, 16), Ui.dp(c, 16), Ui.dp(c, 16))
+                // OP-04: the whole card is a play button — it answers
+                // the press like one.
+                Motion.pressable(this, Ui.RADIUS_CARD)
                 setOnClickListener { cb.onPlaySong(resumeSong.song.id) }
             }
             card.addView(Ui.artwork(c, resumeSong.song.id, 64, Ui.RADIUS_TILE))
@@ -517,7 +535,17 @@ object Screens {
                 if (searchFocus) {
                     post {
                         requestFocus()
-                        setSelection(text.length)
+                        // OP-07: back to where the cursor was — mid-word
+                        // edits are possible now; before, every rebuild
+                        // forced it to the end and text could only be
+                        // erased and retyped.
+                        setSelection(
+                            if (searchSelection >= 0) {
+                                searchSelection.coerceIn(0, text.length)
+                            } else {
+                                text.length
+                            }
+                        )
                     }
                 }
             }
@@ -539,6 +567,7 @@ object Screens {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = Ui.dp(c, 40)
             setPadding(0, Ui.dp(c, 6), Ui.dp(c, 8), Ui.dp(c, 6))
+            Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { onSearchToggle() }
         })
         sortRow.addView(View(c).apply {
@@ -548,6 +577,7 @@ object Screens {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = Ui.dp(c, 40)
             setPadding(Ui.dp(c, 8), Ui.dp(c, 6), 0, Ui.dp(c, 6))
+            Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { onSortTap() }
         })
         col.addView(sortRow)
@@ -603,16 +633,24 @@ object Screens {
             }
         }
         val sv = Ui.scroll(c, col)
-        // Large-title collapse: as the shelf scrolls, the big title shrinks
-        // toward a compact size (Apple Music large-title behavior,
-        // approximated on a plain ScrollView).
-        titleTv.pivotX = 0f
+        // Large-title collapse: as the shelf scrolls, the big title
+        // shrinks toward a compact size (Apple Music large-title
+        // behavior). OP-13: through v0.9.0 this scaled the view only —
+        // the layout kept the full height, so the shrunken title left
+        // a growing blank under itself. The type itself now shrinks
+        // (30sp -> 22sp), in half-sp steps: the layout follows, the
+        // content below genuinely packs up against the title, and the
+        // quantization keeps layout passes to a handful per collapse
+        // instead of one per scroll frame.
+        var titleSp = Ui.TYPE_DISPLAY
         sv.setOnScrollChangeListener { _, _, scrollY, _, _ ->
-            if (titleTv.height > 0) titleTv.pivotY = titleTv.height.toFloat()
             val f = (scrollY.toFloat() / Ui.dp(c, 90)).coerceIn(0f, 1f)
-            val s = 1f - 0.26f * f
-            titleTv.scaleX = s
-            titleTv.scaleY = s
+            val target = Ui.TYPE_DISPLAY - 8f * f
+            val quantized = kotlin.math.round(target * 2f) / 2f
+            if (quantized != titleSp) {
+                titleSp = quantized
+                titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, quantized)
+            }
         }
         return sv
     }
@@ -634,7 +672,13 @@ object Screens {
             // adds no always-visible element to the shelf, which is how
             // it coexists with the minimal rules (decision recorded in
             // the delivery log).
-            setOnLongClickListener {
+            setOnLongClickListener { v ->
+                // OP-09: the long-press menu has no visible affordance
+                // (the minimal rules forbid per-row buttons), so its
+                // existence is announced the moment it succeeds — the
+                // haptic confirms "something was caught" before the
+                // dialog appears, tying the dialog to this row's press.
+                Motion.haptic(v, Motion.Haptic.LONG_PRESS)
                 cb.onSongLongPress(swv.song.id)
                 true
             }
@@ -732,6 +776,7 @@ object Screens {
             gravity = Gravity.CENTER
             tag = "grabber"
             minimumHeight = Ui.dp(c, 32)
+            Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { cb.onClosePlayerSheet() }
         }
         grabberRow.addView(View(c).apply {
@@ -796,7 +841,13 @@ object Screens {
             gravity = Gravity.CENTER
             // DR-03: the star glyph stays 28sp, its touch target is 48dp.
             layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
-            setOnClickListener { cb.onToggleStar(song.id) }
+            Motion.pressable(this, -1)
+            // OP-05: ★ is a decision ("keep this song") — it lands with
+            // the confirm haptic, the sheet's one strong tactile beat.
+            setOnClickListener { v ->
+                Motion.haptic(v, Motion.Haptic.CONFIRM)
+                cb.onToggleStar(song.id)
+            }
         })
         col.addView(header)
         // "Artist" line: who/what made it (service ・ model), gray under the
@@ -823,6 +874,20 @@ object Screens {
 
         // Thumbless thin scrubber, Apple Music style: strong-gray elapsed
         // fill on a mid-gray track, small gray time labels at both ends.
+        // The labels are created BEFORE the bar: OP-11 — while dragging,
+        // they follow the finger (the seek listener writes them), so the
+        // target time is readable before the finger lifts. (Through
+        // v0.9.0 they only caught up via the 500ms poll, after release.)
+        val elapsedTv = Ui.text(c, Ui.formatDuration(positionMs), 12f, Ui.MUTED).apply {
+            tag = "elapsed"
+        }
+        val remainTv = Ui.text(
+            c, "-${Ui.formatDuration((current.durationMs - positionMs).coerceAtLeast(0))}",
+            12f, Ui.MUTED,
+        ).apply {
+            tag = "remain"
+            gravity = Gravity.END
+        }
         val seek = SeekBar(c).apply {
             tag = "seek"
             max = (current.durationMs.coerceAtLeast(1)).toInt()
@@ -840,30 +905,30 @@ object Screens {
             ).apply { topMargin = Ui.dp(c, 6) }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser) cb.onSeekTo(p.toLong())
+                    if (fromUser) {
+                        cb.onSeekTo(p.toLong())
+                        elapsedTv.text = Ui.formatDuration(p.toLong())
+                        val dur = sb?.max ?: 0
+                        remainTv.text =
+                            "-${Ui.formatDuration((dur - p).coerceAtLeast(0).toLong())}"
+                    }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
         col.addView(seek)
-        val remain = current.durationMs - positionMs
         val times = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = Ui.dp(c, 2) }
         }
-        times.addView(Ui.text(c, Ui.formatDuration(positionMs), 12f, Ui.MUTED).apply {
-            tag = "elapsed"
-        })
+        times.addView(elapsedTv)
         times.addView(View(c).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
-        times.addView(Ui.text(c, "-${Ui.formatDuration(remain.coerceAtLeast(0))}", 12f, Ui.MUTED).apply {
-            tag = "remain"
-            gravity = Gravity.END
-        })
+        times.addView(remainTv)
         col.addView(times)
 
         // Transport row, Apple Music spacing: shuffle / prev / big plain
@@ -886,6 +951,9 @@ object Screens {
                     if (forward) marginStart = Ui.dp(c, 14) else marginEnd = Ui.dp(c, 14)
                 }
                 setPadding(Ui.dp(c, 9), Ui.dp(c, 9), Ui.dp(c, 9), Ui.dp(c, 9))
+                // OP-04: transport buttons answer the press too — a
+                // round ripple behind the glyph.
+                Motion.pressable(this, -1)
                 setOnClickListener { onClick() }
             }
         fun modeButton(drawable: Drawable, tag: String, onClick: () -> Unit): ImageView =
@@ -895,6 +963,7 @@ object Screens {
                 contentDescription = tag
                 layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
                 setPadding(Ui.dp(c, 11), Ui.dp(c, 11), Ui.dp(c, 11), Ui.dp(c, 11))
+                Motion.pressable(this, -1)
                 setOnClickListener { onClick() }
             }
         transport.addView(modeButton(
@@ -904,6 +973,10 @@ object Screens {
         transport.addView(Ui.text(c, if (isPlaying) "❚❚" else "▶", 46f, Ui.TEXT, bold = true).apply {
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 76), Ui.dp(c, 76))
+            // OP-04: the sheet's main actor had NO press answer at all
+            // through v0.9.0 — the single most-touched element on the
+            // screen. It gets the round ripple like its neighbors.
+            Motion.pressable(this, -1)
             setOnClickListener { cb.onTogglePlayPause() }
             tag = "playbtn"
         })
@@ -932,6 +1005,7 @@ object Screens {
                 gravity = Gravity.CENTER
                 minimumHeight = Ui.dp(c, 44)
                 setPadding(Ui.dp(c, 14), 0, Ui.dp(c, 14), 0)
+                Motion.pressable(this, Ui.RADIUS_TILE)
                 setOnClickListener { onClick() }
             }
         utility.addView(utilityButton("-10秒") { cb.onSeekBy(-10_000L) })
@@ -984,6 +1058,7 @@ object Screens {
             gravity = Gravity.CENTER
             minimumHeight = Ui.dp(c, 48) // DR-03 touch target
             setPadding(0, Ui.dp(c, 6), 0, 0)
+            Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { cb.onSleepTimerTap() }
         })
 
@@ -1004,7 +1079,11 @@ object Screens {
                 // DR-03: 44dp minimum touch height inside the track.
                 minimumHeight = Ui.dp(c, 44)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener { onClick() }
+                Motion.pressable(this, Ui.RADIUS_TILE)
+                setOnClickListener { v ->
+                    Motion.haptic(v, Motion.Haptic.TICK)
+                    onClick()
+                }
             }
         tabs.addView(segment("歌詞", sheetTab == 0) { cb.onSheetTab(0) })
         tabs.addView(segment("つぎ", sheetTab == 1) { cb.onSheetTab(1) })
@@ -1032,6 +1111,7 @@ object Screens {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = Gravity.CENTER_VERTICAL
                             setPadding(0, Ui.dp(c, 7), 0, Ui.dp(c, 7))
+                            Motion.pressable(this, Ui.RADIUS_TILE)
                             setOnClickListener { cb.onPlaySong(h.songId) }
                         }
                         val texts = Ui.column(c).apply {
@@ -1104,6 +1184,7 @@ object Screens {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = Ui.dp(c, 48) // DR-03 touch target
             setPadding(0, Ui.dp(c, 4), 0, 0)
+            Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { cb.onUnbundleVersion(current) }
         })
 
@@ -1116,6 +1197,7 @@ object Screens {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = Ui.dp(c, 48) // DR-03 touch target
             setPadding(0, Ui.dp(c, 4), 0, 0)
+            Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { cb.onDeleteSong(song) }
         })
 
@@ -1143,6 +1225,7 @@ object Screens {
             gravity = Gravity.CENTER
             minimumHeight = Ui.dp(c, 48) // DR-03 touch target
             setPadding(Ui.dp(c, 16), 0, Ui.dp(c, 4), 0)
+            Motion.pressable(this, -1)
             setOnClickListener { cb.onCrossfadeToggle() }
         })
         col.addView(fadeRow)
@@ -1181,6 +1264,7 @@ object Screens {
             Ui.text(c, label, Ui.TYPE_BODY, Ui.MUTED, bold = true).apply {
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 44), Ui.dp(c, 48))
+                Motion.pressable(this, -1)
                 setOnClickListener { onClick() }
             }
         row.addView(queueButton("↑") { cb.onQueueMove(index, -1) })
@@ -1292,6 +1376,7 @@ object Screens {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = Ui.dp(c, 48) // DR-03 touch target
             setPadding(0, Ui.dp(c, 4), 0, 0)
+            Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { cb.onDiscardPending(item) }
         })
         return card
