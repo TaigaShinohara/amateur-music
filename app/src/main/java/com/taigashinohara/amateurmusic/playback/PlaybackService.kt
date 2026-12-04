@@ -45,11 +45,29 @@ class PlaybackService : MediaLibraryService() {
     private var fadeStep: Runnable? = null
     private var fadeOutStartedForIndex = -1
 
+    // OP-12: the poll exists only while it can possibly act — playing
+    // with crossfade on. Through v0.9.0 it ran every 200ms for the
+    // service's whole life (paused, crossfade off, nothing loaded),
+    // waking the main thread to decide "nothing to do" forever.
+    private var pollRunning = false
+
     private val crossfadePoll = object : Runnable {
         override fun run() {
+            if (!pollRunning) return
             tickCrossfade()
-            fadeHandler.postDelayed(this, CROSSFADE_POLL_MS)
+            if (pollRunning) fadeHandler.postDelayed(this, CROSSFADE_POLL_MS)
         }
+    }
+
+    private fun startCrossfadePoll() {
+        if (pollRunning) return
+        pollRunning = true
+        fadeHandler.post(crossfadePoll)
+    }
+
+    private fun stopCrossfadePoll() {
+        pollRunning = false
+        fadeHandler.removeCallbacks(crossfadePoll)
     }
 
     private val fadeListener = object : Player.Listener {
@@ -62,9 +80,13 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (!isPlaying) {
+            if (isPlaying) {
+                if (crossfadeEnabled()) startCrossfadePoll()
+            } else {
                 // A pause must never leave the volume faded down: the
-                // next play would start silent.
+                // next play would start silent. And a paused player
+                // needs no poll (OP-12).
+                stopCrossfadePoll()
                 cancelFade()
                 player?.volume = 1f
             }
@@ -78,7 +100,10 @@ class PlaybackService : MediaLibraryService() {
     private fun tickCrossfade() {
         val p = player ?: return
         if (!crossfadeEnabled()) {
+            // Switched off mid-play: restore full volume and put the
+            // poll to sleep — it wakes again on the next play.
             if (fadeStep == null && p.volume != 1f) p.volume = 1f
+            stopCrossfadePoll()
             return
         }
         if (!p.isPlaying || !p.hasNextMediaItem() ||
@@ -111,8 +136,13 @@ class PlaybackService : MediaLibraryService() {
             override fun run() {
                 val pl = player ?: return
                 step++
-                val t = step.toFloat() / steps
-                pl.volume = from + (to - from) * t.coerceAtMost(1f)
+                val t = (step.toFloat() / steps).coerceAtMost(1f)
+                // OP-12: smoothstep easing instead of a linear ramp —
+                // at 50ms steps the volume curve bends at both ends
+                // (slow-fast-slow), so the ear hears a fade, not a
+                // staircase of 30 equal notches.
+                val eased = t * t * (3f - 2f * t)
+                pl.volume = from + (to - from) * eased
                 if (step < steps) {
                     fadeHandler.postDelayed(this, CROSSFADE_STEP_MS)
                 } else {
@@ -229,7 +259,8 @@ class PlaybackService : MediaLibraryService() {
         player = p
         p.addListener(fadeListener)
         session = MediaLibrarySession.Builder(this, p, libraryCallback).build()
-        fadeHandler.post(crossfadePoll)
+        // OP-12: no poll at startup — it starts with the first play
+        // (and only while crossfade is on); see fadeListener.
     }
 
     override fun onGetSession(
@@ -257,7 +288,8 @@ class PlaybackService : MediaLibraryService() {
     companion object {
         /** Fade length at track boundaries when crossfade is on. */
         const val CROSSFADE_MS = 3_000L
-        private const val CROSSFADE_STEP_MS = 100L
+        /** OP-12: 50ms steps (was 100ms) under a smoothstep curve. */
+        private const val CROSSFADE_STEP_MS = 50L
         private const val CROSSFADE_POLL_MS = 200L
     }
 }

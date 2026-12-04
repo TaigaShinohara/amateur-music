@@ -92,6 +92,15 @@ interface LibraryDao {
     fun ignoredUris(): Set<String>
     fun addIgnoredUri(uri: String)
 
+    /**
+     * Runs [block] as one write batch (OP-10): a multi-row operation
+     * (an import of N files, a delete with its ignore-list entries)
+     * persists ONCE at the end instead of rewriting the whole JSON
+     * file per row. The in-memory state is identical either way; only
+     * the disk writes coalesce. Default: no batching.
+     */
+    fun <T> batched(block: () -> T): T = block()
+
     companion object {
         const val HISTORY_CAP = 50
     }
@@ -106,6 +115,21 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
     private var resume: ResumeEntity? = null
     private val history = mutableListOf<HistoryEntity>()
     private val ignored = mutableSetOf<String>()
+
+    /** OP-10: while > 0, persist() is deferred; the outermost batch
+     *  exit performs the one write. */
+    private var batchDepth = 0
+
+    @Synchronized
+    override fun <T> batched(block: () -> T): T {
+        batchDepth++
+        try {
+            return block()
+        } finally {
+            batchDepth--
+            if (batchDepth == 0) persist()
+        }
+    }
 
     init {
         if (file != null && file.exists()) {
@@ -220,6 +244,7 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
     }
 
     private fun persist() {
+        if (batchDepth > 0) return // the batch's exit writes once (OP-10)
         val f = file ?: return
         try {
             f.parentFile?.mkdirs()

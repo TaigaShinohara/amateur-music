@@ -25,8 +25,13 @@ class Library(private val dao: LibraryDao) {
     fun isEmpty(): Boolean = dao.songCount() == 0 && dao.pending().isEmpty()
 
     /** Import scanned files: known URIs are skipped, the rest are bundled,
-     *  sent to a new song, or parked in 入れる when undecidable. */
-    fun importScanned(files: List<ScannedFile>): ImportResult {
+     *  sent to a new song, or parked in 入れる when undecidable.
+     *  The whole import is one write batch (OP-10): N files used to mean
+     *  N full JSON rewrites (lyrics and prompts included) on the io
+     *  thread the play path also needed. */
+    fun importScanned(files: List<ScannedFile>): ImportResult = dao.batched { importScannedNow(files) }
+
+    private fun importScannedNow(files: List<ScannedFile>): ImportResult {
         val snap = snapshot()
         // Ignored URIs (deleted / discarded by the user, v0.9.0) count as
         // known: a removal the next scan silently undoes is not a removal.
@@ -179,7 +184,9 @@ class Library(private val dao: LibraryDao) {
      * promises. Only rows carrying the sample id prefixes are touched.
      * Returns true when anything was removed.
      */
-    fun retireSamplesIfRealSongsExist(): Boolean {
+    fun retireSamplesIfRealSongsExist(): Boolean = dao.batched { retireSamplesNow() }
+
+    private fun retireSamplesNow(): Boolean {
         if (dao.songs().none { !it.id.startsWith(SampleData.SAMPLE_SONG_PREFIX) }) {
             return false
         }
@@ -254,15 +261,19 @@ class Library(private val dao: LibraryDao) {
      * exactly this before it happens.
      */
     fun deleteSong(songId: String) {
-        val snap = snapshot()
-        val target = snap.song(songId) ?: return
-        for (v in target.versions) {
-            dao.addIgnoredUri(v.uri)
-            dao.deleteVersion(v.id)
+        // One batch (OP-10): rows + ignore entries + resume/history
+        // cleanup land in a single write, not one per version.
+        dao.batched {
+            val snap = snapshot()
+            val target = snap.song(songId) ?: return@batched
+            for (v in target.versions) {
+                dao.addIgnoredUri(v.uri)
+                dao.deleteVersion(v.id)
+            }
+            dao.deleteSong(songId)
+            if (snap.resume?.songId == songId) dao.clearResume()
+            dao.clearHistoryForSong(songId)
         }
-        dao.deleteSong(songId)
-        if (snap.resume?.songId == songId) dao.clearResume()
-        dao.clearHistoryForSong(songId)
     }
 
     /**
