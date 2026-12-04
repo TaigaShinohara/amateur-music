@@ -63,11 +63,16 @@ class SpringValueTest {
 
     @Test
     fun sheetSpringSettlesWithinGate() {
-        // Gate 7: daily motions land within ~400ms. The sheet spring
-        // (w=16, z=0.88) crossing a full phone height must settle in
-        // that window.
+        // Gate 7: daily motions land within ~400ms. The PRODUCTION
+        // sheet spring crossing a full phone height must settle in
+        // that window (w=16 measured 683ms and was stiffened to 28).
         val s = SpringValue(2500f, target = 0f)
-        val steps = runToSettle(s, 16f, 0.88f, 1f / 60f)
+        val steps = runToSettle(
+            s,
+            com.taigashinohara.amateurmusic.ui.Motion.SPRING_SHEET_W,
+            com.taigashinohara.amateurmusic.ui.Motion.SPRING_SHEET_Z,
+            1f / 60f,
+        )
         val ms = steps * (1000f / 60f)
         assertTrue("sheet spring settled in ${ms}ms (gate: ~400ms)", ms <= 450f)
     }

@@ -31,9 +31,10 @@ object Motion {
     const val SLOW_MS = 350L
 
     // Spring tokens (analytic solution, see SpringValue). The sheet is a
-    // large surface: between soft (w=13, z=0.86) and snappy (w=22,
-    // z=0.80), biased to settle inside the 400ms gate.
-    const val SPRING_SHEET_W = 16f
+    // large surface: w=28, z=0.88 settles a full-height travel in
+    // ~0.42s — inside gate 7's ~400ms — with a whisper of overshoot
+    // (0.3%). w=16 measured 683ms in SpringValueTest: too stately.
+    const val SPRING_SHEET_W = 28f
     const val SPRING_SHEET_Z = 0.88f
 
     /** Test hook: JVM screenshot tests capture the RESTING state, so

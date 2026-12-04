@@ -253,6 +253,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
+            tag = "sheetframe"
             visibility = View.GONE
         }
         root.addView(sheetFrame)
@@ -678,6 +679,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     // render instead of a full rebuild per character.
                     if (q != searchQuery) {
                         searchQuery = q
+                        // Capture the cursor NOW, at the keystroke —
+                        // by the time a debounced render runs, this is
+                        // the position the replacement field must
+                        // restore (render() re-reads it if the field is
+                        // still focused then, which agrees).
+                        (contentFrame.findFocus() as? EditText)?.let { f ->
+                            if (f.tag == "searchfield") searchSelStart = f.selectionStart
+                        }
                         val now = android.os.SystemClock.uptimeMillis()
                         mainHandler.removeCallbacks(searchRenderRunnable)
                         if (now - lastSearchRenderMs >= SEARCH_DEBOUNCE_MS) {
@@ -697,9 +706,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         contentFrame.addView(view)
         renderedTab = tab
         // OP-02: restore this tab's scroll position into the new list.
+        // Twice on purpose: immediately (right when the previous view
+        // was already laid out) and posted (covers the first layout of
+        // a fresh view, which clamps an early scrollTo to 0).
         val restoreY = contentScrollY[tab] ?: 0
         if (restoreY > 0) {
             (view as? ScrollView)?.let { sv ->
+                sv.scrollTo(0, restoreY)
                 sv.post { sv.scrollTo(0, restoreY) }
             }
         }
@@ -806,6 +819,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         val sheetScroll = sheetFrame.getChildAt(0) as? ScrollView
         if (sheetScroll != null && sheetScrollY > 0) {
             val y = sheetScrollY
+            sheetScroll.scrollTo(0, y)
             sheetScroll.post { sheetScroll.scrollTo(0, y) }
         }
         // OP-06: the artwork "breathes" with playback — but as a real

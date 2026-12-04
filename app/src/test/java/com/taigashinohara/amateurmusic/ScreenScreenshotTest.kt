@@ -59,6 +59,12 @@ class ScreenScreenshotTest {
     }
 
     private fun launch(permissionAsked: Boolean): MainActivity {
+        // OP-01/OP-14: goldens capture the RESTING state. Animations
+        // are disabled for the whole test process — the same instant
+        // path reduced-motion takes on a device — so the sheet, the
+        // mini player and the padding are always at their final state
+        // when a screenshot is taken, never mid-flight.
+        com.taigashinohara.amateurmusic.ui.Motion.testAnimationsDisabled = true
         RuntimeEnvironment.getApplication()
             .getSharedPreferences("amateur", Context.MODE_PRIVATE)
             .edit().putBoolean("permissionAsked", permissionAsked).apply()
@@ -257,6 +263,16 @@ class ScreenScreenshotTest {
             "no service/model repeat in prompt tab (R2)",
             texts.none { it.contains("サービス：") || it.contains("モデル：") },
         )
+        // OP-01: with animations disabled (test/reduced-motion path),
+        // the opened sheet rests exactly in place — no residual slide
+        // offset on its frame. On a device the same state is where the
+        // spring lands.
+        val sheetFrame = activity.window.decorView.findViewWithTag<View>("sheetframe")
+        assertTrue("sheet frame found", sheetFrame != null)
+        assertTrue(
+            "sheet rests at translationY 0 (OP-01)",
+            sheetFrame!!.translationY == 0f,
+        )
         // The grabber closes the sheet and the mini player returns.
         val grabber = activity.window.decorView.findViewWithTag<View>("grabber")
         assertTrue("grabber exists", grabber != null)
@@ -435,4 +451,37 @@ class ScreenScreenshotTest {
         // Sort row is part of the shelf chrome now (#20).
         assertTrue("sort row (#20)", texts.any { it.startsWith("並び替え：") })
     }
+
+    @Test
+    fun shelfSearchKeepsCursorPosition() {
+        // OP-07: editing the MIDDLE of a query must be possible. The
+        // rebuild after each keystroke used to force the cursor to the
+        // end of the text; now the host captures the selection and the
+        // replacement field restores it.
+        val activity = launch(permissionAsked = true)
+        val root = activity.window.decorView
+        clickClickable(findText(root, "検索")!!)
+        var field = root.findViewWithTag<android.widget.EditText>("searchfield")
+        assertTrue("search field opens", field != null)
+        field!!.setText("駅前")
+        shadowOf(Looper.getMainLooper()).idle()
+        field = root.findViewWithTag("searchfield")
+        assertTrue("field rebuilt", field != null)
+        // Put the cursor after the first character and type there —
+        // an Editable.replace, which is what a real keystroke does
+        // (a programmatic setText would move the cursor itself and
+        // prove nothing about the restore).
+        field!!.requestFocus()
+        field.setSelection(1)
+        field.text.replace(1, 1, "X")
+        shadowOf(Looper.getMainLooper()).idle()
+        val rebuilt = root.findViewWithTag<android.widget.EditText>("searchfield")
+        assertTrue("field rebuilt again", rebuilt != null)
+        assertTrue(
+            "cursor restored mid-text, not forced to end (OP-07): " +
+                "selection=${rebuilt!!.selectionStart}",
+            rebuilt.selectionStart == 2,
+        )
+    }
+
 }
