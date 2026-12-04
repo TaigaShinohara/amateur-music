@@ -55,9 +55,12 @@ import com.taigashinohara.amateurmusic.playback.PlaybackService
 import com.taigashinohara.amateurmusic.playback.QueueState
 import com.taigashinohara.amateurmusic.playback.SleepTimer
 import com.taigashinohara.amateurmusic.ui.HistoryEntryView
+import com.taigashinohara.amateurmusic.ui.Motion
 import com.taigashinohara.amateurmusic.ui.QueueEntryView
 import com.taigashinohara.amateurmusic.ui.ScreenCallbacks
 import com.taigashinohara.amateurmusic.ui.Screens
+import com.taigashinohara.amateurmusic.ui.SpringDriver
+import com.taigashinohara.amateurmusic.ui.SpringValue
 import com.taigashinohara.amateurmusic.ui.ShelfFilter
 import com.taigashinohara.amateurmusic.ui.ShelfQuery
 import com.taigashinohara.amateurmusic.ui.ShelfSort
@@ -69,6 +72,11 @@ import java.util.concurrent.Executors
 class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private val io = Executors.newSingleThreadExecutor()
+
+    /** OP-03: play preflight (file-existence check) runs on its OWN
+     *  executor, beside the play request — never in front of it, and
+     *  never queued behind a Downloads scan on [io]. */
+    private val playIo = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var library: Library
     private var snapshot: LibrarySnapshot? = null
@@ -139,7 +147,52 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private lateinit var sheetFrame: FrameLayout
     private var miniPlayView: TextView? = null
     private var miniVisible = false
-    private var lastPollPlaying = false
+
+    // --- operability v1 (v0.10.0) state --------------------------------
+    /** OP-01: the sheet's slide spring (one driver for the sheet's whole
+     *  life, so an interrupted close re-opens from its current position
+     *  and velocity). [sheetClosing] is true while a close animation is
+     *  in flight; the logical [sheetOpen] flips only when it lands. */
+    private var sheetDriver: SpringDriver? = null
+    private var sheetClosing = false
+
+    /** OP-16: render coalescing — at most one queued full render per
+     *  frame, however many state changes arrive together. */
+    private var renderQueued = false
+
+    /** OP-02: scroll positions survive rebuilds. [renderedTab] is the
+     *  tab the current content view belongs to (the click handler has
+     *  already switched [tab] when render() runs). */
+    private var renderedTab = 0
+    private val contentScrollY = mutableMapOf<Int, Int>()
+    private var sheetScrollY = 0
+
+    /** OP-07: the search field's cursor, captured before a rebuild so
+     *  the replacement field restores it instead of forcing the end. */
+    private var searchSelStart = -1
+
+    /** OP-07: search renders are debounced (first keystroke immediate,
+     *  bursts coalesce into one trailing render). */
+    private var lastSearchRenderMs = 0L
+    private val searchRenderRunnable = Runnable {
+        lastSearchRenderMs = android.os.SystemClock.uptimeMillis()
+        if (!destroyed) render()
+    }
+
+    /** OP-06: the artwork scale the sheet's artwork should animate
+     *  FROM on the next sheet render (the previous resting scale), set
+     *  by the play-state listener; consumed by renderSheet(). */
+    private var artScaleFrom: Float? = null
+
+    /** OP-08: the mini player's content-padding animator, so a flip
+     *  mid-animation restarts from the current padding, not a jump. */
+    private var contentPadAnimator: android.animation.ValueAnimator? = null
+    private var contentPadBottom = -1
+
+    /** OP-03: the version the parallel preflight found missing, so the
+     *  player-error path does not stack a second toast on top of the
+     *  "file not found" one. */
+    private var notFoundVersionId: String? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -204,6 +257,25 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
         root.addView(sheetFrame)
         setContentView(root)
+        // OP-15: until the first snapshot lands, the content area shows
+        // a quiet loading state instead of a blank background — the
+        // first impression must not read as "frozen". render() replaces
+        // it the moment data arrives (it clears the frame first).
+        val loading = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        loading.addView(android.widget.ProgressBar(this).apply {
+            isIndeterminate = true
+        })
+        loading.addView(Ui.text(this, "読み込み中", Ui.TYPE_CAPTION, Ui.MUTED).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, Ui.dp(this@MainActivity, 10), 0, 0)
+        })
+        contentFrame.addView(loading)
         // Back closes the sheet before it leaves the app.
         onBackPressedDispatcher.addCallback(
             this,
@@ -266,10 +338,12 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onDestroy() {
         saveResumeNow()
-        // Stop the 500ms polling loop and any pending sleep-timer callback
+        // Stop the position polling loop and any pending sleep-timer callback
         // with this instance: before this fix, every rotation left another
         // loop running forever against a detached view hierarchy.
         destroyed = true
+        sheetDriver?.cancel()
+        contentPadAnimator?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         try {
             contentResolver.unregisterContentObserver(mediaObserver)
@@ -281,6 +355,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         localPlayer?.release()
         localPlayer = null
         io.shutdown()
+        playIo.shutdown()
         super.onDestroy()
     }
 
@@ -293,10 +368,53 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      * edit button and unbundle link disappearing behind the tab bar).
      * Per-screen bottom padding is now just breathing room.
      */
-    private fun applyContentPadding() {
-        val bottom = Ui.dp(this, TAB_BAR_DP) + bottomInset +
+    /** The content's resting bottom padding for the current bar state. */
+    private fun contentBottomTarget(): Int =
+        Ui.dp(this, TAB_BAR_DP) + bottomInset +
             if (miniVisible) Ui.dp(this, MINI_HEIGHT_DP + MINI_GAP_DP) else 0
-        contentFrame.setPadding(0, topInset, 0, bottom)
+
+    private fun applyContentPadding() {
+        // An instant change (insets arriving, reduced motion) cancels
+        // any padding animation in flight and lands on the target.
+        contentPadAnimator?.cancel()
+        contentPadAnimator = null
+        contentPadBottom = contentBottomTarget()
+        contentFrame.setPadding(0, topInset, 0, contentPadBottom)
+    }
+
+    /**
+     * OP-08: the mini player's arrival used to resize the content area
+     * in one instant step — the shelf jumped at the exact moment of the
+     * app's happiest event (a song starting). The padding now travels
+     * with the bar over BASE_MS, and a flip mid-animation restarts from
+     * the padding as it currently stands.
+     */
+    private fun animateContentPadding() {
+        if (!Motion.animationsEnabled(this)) {
+            applyContentPadding()
+            return
+        }
+        val from = if (contentPadBottom >= 0) contentPadBottom else contentBottomTarget()
+        val to = contentBottomTarget()
+        contentPadAnimator?.cancel()
+        if (from == to) {
+            applyContentPadding()
+            return
+        }
+        contentPadAnimator = android.animation.ValueAnimator.ofInt(from, to).apply {
+            duration = Motion.BASE_MS
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { anim ->
+                contentPadBottom = anim.animatedValue as Int
+                contentFrame.setPadding(0, topInset, 0, contentPadBottom)
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    contentPadAnimator = null
+                }
+            })
+            start()
+        }
     }
 
     /** Dialog buttons in the app palette: red confirm, gray cancel.
@@ -339,6 +457,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
                 setOnClickListener { tab = i; render() }
             }
+            Motion.pressable(tv, 0)
             tv.tag = "tab-$i"
             bar.addView(tv)
         }
@@ -354,8 +473,25 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 if (currentVersionId == null) {
                     currentVersionId = snap.resume?.versionId
                 }
-                render()
+                scheduleRender()
             }
+        }
+    }
+
+    /**
+     * OP-16: coalesced render. Player callbacks and background
+     * completions often arrive in bursts (a transition fires three
+     * listeners at once); each used to trigger its own full rebuild.
+     * scheduleRender() folds a burst into ONE rebuild on the next
+     * frame. Direct user actions keep calling render() — their feedback
+     * must be immediate (principle 3), never queued.
+     */
+    private fun scheduleRender() {
+        if (destroyed || renderQueued) return
+        renderQueued = true
+        mainHandler.post {
+            renderQueued = false
+            if (!destroyed) render()
         }
     }
 
@@ -396,15 +532,51 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             visibility = View.GONE
             setOnClickListener { openSheet() }
         }
+        // OP-04: the bar itself answers the press (it is the sheet's
+        // door — the press feedback is the start of that continuity).
+        Motion.pressable(bar, Ui.RADIUS_TILE)
         return bar
     }
 
     private fun updateMiniPlayer(snap: LibrarySnapshot) {
         val version = currentVersionId?.let { snap.version(it) }
         val song = version?.let { snap.song(it.songId) }?.song
-        miniVisible = !sheetOpen && song != null
-        miniPlayer.visibility = if (miniVisible) View.VISIBLE else View.GONE
-        applyContentPadding()
+        val shouldShow = !sheetOpen && song != null
+        // OP-08: visibility flips are animated (the bar slides up from
+        // below the tab bar while the content padding travels with it);
+        // a flip back mid-animation reverses from the current position.
+        if (shouldShow != miniVisible) {
+            miniVisible = shouldShow
+            val travel = Ui.dp(this, MINI_HEIGHT_DP + MINI_GAP_DP).toFloat()
+            if (Motion.animationsEnabled(this)) {
+                if (shouldShow) {
+                    miniPlayer.visibility = View.VISIBLE
+                    if (miniPlayer.translationY == 0f) {
+                        miniPlayer.translationY = travel
+                        miniPlayer.alpha = 0f
+                    }
+                    miniPlayer.animate().translationY(0f).alpha(1f)
+                        .setDuration(Motion.BASE_MS)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator())
+                        .start()
+                } else {
+                    miniPlayer.animate().translationY(travel).alpha(0f)
+                        .setDuration(Motion.BASE_MS)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator())
+                        .withEndAction {
+                            if (!miniVisible) miniPlayer.visibility = View.GONE
+                        }
+                        .start()
+                }
+                animateContentPadding()
+            } else {
+                miniPlayer.animate().cancel()
+                miniPlayer.translationY = 0f
+                miniPlayer.alpha = 1f
+                miniPlayer.visibility = if (shouldShow) View.VISIBLE else View.GONE
+                applyContentPadding()
+            }
+        }
         miniPlayView = null
         if (song == null) return
         miniPlayer.removeAllViews()
@@ -457,6 +629,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             )
             setOnClickListener { onTogglePlayPause() }
         }
+        Motion.pressable(play, -1)
         miniPlayView = play
         miniPlayer.addView(play)
     }
@@ -465,8 +638,18 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         val snap = snapshot ?: return
         // While the user is typing in the search field, the rebuild must
         // hand focus back to its replacement (see Screens.shelf).
-        val searchHadFocus = searchOpen &&
-            contentFrame.findFocus()?.tag == "searchfield"
+        val focusedField = contentFrame.findFocus() as? EditText
+        val searchHadFocus = searchOpen && focusedField?.tag == "searchfield"
+        // OP-07: the cursor goes back where the user's finger left it,
+        // not to the end of the text.
+        searchSelStart = if (searchHadFocus) focusedField.selectionStart else -1
+        // OP-02: remember where each tab's list was scrolled to BEFORE
+        // the rebuild throws the old ScrollView away; the new one is
+        // restored below. (Saved under renderedTab — the tab field has
+        // already been switched by the click that caused this render.)
+        (contentFrame.getChildAt(0) as? ScrollView)?.let {
+            contentScrollY[renderedTab] = it.scrollY
+        }
         contentFrame.removeAllViews()
         val view = when (tab) {
             0 -> Screens.shelf(
@@ -482,6 +665,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 searchOpen = searchOpen,
                 searchQuery = searchQuery,
                 searchFocus = searchHadFocus,
+                searchSelection = searchSelStart,
                 sort = sort,
                 onSearchToggle = {
                     searchOpen = !searchOpen
@@ -489,9 +673,19 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     render()
                 },
                 onSearchQuery = { q ->
+                    // OP-07: the first keystroke renders at once;
+                    // a burst of typing coalesces into one trailing
+                    // render instead of a full rebuild per character.
                     if (q != searchQuery) {
                         searchQuery = q
-                        render()
+                        val now = android.os.SystemClock.uptimeMillis()
+                        mainHandler.removeCallbacks(searchRenderRunnable)
+                        if (now - lastSearchRenderMs >= SEARCH_DEBOUNCE_MS) {
+                            lastSearchRenderMs = now
+                            render()
+                        } else {
+                            mainHandler.postDelayed(searchRenderRunnable, SEARCH_DEBOUNCE_MS)
+                        }
                     }
                 },
                 onSortTap = { showSortDialog() },
@@ -501,6 +695,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             else -> Screens.inbox(this, snap, this)
         }
         contentFrame.addView(view)
+        renderedTab = tab
+        // OP-02: restore this tab's scroll position into the new list.
+        val restoreY = contentScrollY[tab] ?: 0
+        if (restoreY > 0) {
+            (view as? ScrollView)?.let { sv ->
+                sv.post { sv.scrollTo(0, restoreY) }
+            }
+        }
         // Two tabs since v0.8.0. The old 「いま」 tab also carried a ▶
         // glyph that read as a play button (minimal audit O17, blocking
         // noise) — it is gone with the tab.
@@ -530,6 +732,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     /** Builds the expanded player sheet's content for the loaded song. */
     private fun renderSheet(snap: LibrarySnapshot) {
+        // OP-02: the sheet's own scroll position (lyrics reading, the
+        // queue list) survives rebuilds too — a play/pause change must
+        // not throw the reader back to the top.
+        (sheetFrame.getChildAt(0) as? ScrollView)?.let { sheetScrollY = it.scrollY }
         sheetFrame.removeAllViews()
         val player = activePlayer()
         val positionMs = player?.currentPosition
@@ -593,8 +799,38 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 cb = this,
             )
         )
+        // Restore the sheet's scroll position (posted after the LRC
+        // follow below is decided: when the sung line changed, ITS
+        // scroll is posted later and wins — following the song is the
+        // newer intent).
+        val sheetScroll = sheetFrame.getChildAt(0) as? ScrollView
+        if (sheetScroll != null && sheetScrollY > 0) {
+            val y = sheetScrollY
+            sheetScroll.post { sheetScroll.scrollTo(0, y) }
+        }
+        // OP-06: the artwork "breathes" with playback — but as a real
+        // transition. The rebuilt artwork is created at its resting
+        // scale by Screens; when the play state just flipped, start it
+        // at the PREVIOUS resting scale in this same frame (before any
+        // draw) and animate it home, so the change is seen as motion,
+        // not as another teleport. 300ms with a small overshoot — the
+        // old 450ms exceeded the 400ms gate.
+        val fromScale = artScaleFrom
+        artScaleFrom = null
+        if (fromScale != null && Motion.animationsEnabled(this)) {
+            val art = sheetFrame.findViewWithTag<View>("artwork")
+            val targetScale = if (player?.isPlaying == true) 1f else 0.86f
+            if (art != null && fromScale != targetScale) {
+                art.scaleX = fromScale
+                art.scaleY = fromScale
+                art.animate().scaleX(targetScale).scaleY(targetScale)
+                    .setDuration(300)
+                    .setInterpolator(android.view.animation.OvershootInterpolator(0.7f))
+                    .start()
+            }
+        }
         // Keep the sung LRC line in view — but only when the line
-        // actually changed, so the sheet's 500ms refresh never fights
+        // actually changed, so the sheet's periodic refresh never fights
         // the user's own scrolling through the lyrics.
         if (sheetTab == 0 && lrcLines != null && lrcIndex > 0 && lrcIndexChanged) {
             scrollLyricsToLine(lrcIndex)
@@ -618,6 +854,34 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         scroll.post { scroll.smoothScrollTo(0, (y - Ui.dp(this, 120)).coerceAtLeast(0)) }
     }
 
+    /** The sheet's slide driver: one spring for the sheet's whole
+     *  life, so opening, closing and interrupting either are the same
+     *  motion retargeted — never a restart (principle 5). */
+    private fun sheetSpringDriver(): SpringDriver {
+        sheetDriver?.let { return it }
+        val driver = SpringDriver(
+            SpringValue(sheetFrame.translationY),
+            Motion.SPRING_SHEET_W, Motion.SPRING_SHEET_Z,
+            apply = { sheetFrame.translationY = it },
+            onSettled = {
+                if (sheetClosing) {
+                    // The close landed: only NOW does the logical state
+                    // flip and the frame clear (render()).
+                    sheetClosing = false
+                    sheetOpen = false
+                    sheetFrame.translationY = 0f
+                    if (!destroyed) render()
+                }
+            },
+        )
+        sheetDriver = driver
+        return driver
+    }
+
+    private fun sheetHeightPx(): Float =
+        if (sheetFrame.height > 0) sheetFrame.height.toFloat()
+        else resources.displayMetrics.heightPixels.toFloat()
+
     /** Opens the player sheet (mini player tap). Only meaningful while a
      *  song is loaded — the sheet has no empty state (audit I21). */
     private fun openSheet() {
@@ -625,18 +889,48 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         val hasSong = currentVersionId?.let { snap.version(it) } != null ||
             snap.resume != null
         if (!hasSong) return
+        // OP-01: the sheet grows out of the mini player at the bottom
+        // of the screen — a slide on an analytic spring, interruptible
+        // at any point. Through v0.9.0 this was an instant visibility
+        // flip, chosen for JVM-test determinism; that concern is now
+        // answered on the test side (animations disabled there, which
+        // is the same instant path reduced-motion takes — OP-14).
+        val wasClosing = sheetClosing
+        sheetClosing = false
         sheetOpen = true
         render()
-        // No slide animation: the sheet's appearance is instant so its
-        // resting state is always the whole story (the audit's staged-
-        // display check for the sheet is recorded as 未確認; a frozen
-        // mid-animation state under JVM screenshot tests would be worse
-        // than no animation).
+        Motion.haptic(sheetFrame, Motion.Haptic.TICK)
+        if (!Motion.animationsEnabled(this)) {
+            sheetDriver?.cancel()
+            sheetFrame.translationY = 0f
+            return
+        }
+        val driver = sheetSpringDriver()
+        if (!wasClosing && !driver.isRunning) {
+            // Fresh open: start below the screen and spring home. The
+            // value is set before the first draw of the visible frame,
+            // so the sheet is never seen at its resting place first.
+            driver.spring.value = sheetHeightPx()
+            driver.spring.velocity = 0f
+            sheetFrame.translationY = driver.spring.value
+        }
+        driver.retarget(0f)
     }
 
     private fun closeSheet() {
-        sheetOpen = false
-        render()
+        if (!sheetOpen || sheetClosing) return
+        Motion.haptic(sheetFrame, Motion.Haptic.TICK)
+        if (!Motion.animationsEnabled(this)) {
+            sheetOpen = false
+            render()
+            return
+        }
+        // The logical state flips when the spring lands (see the
+        // driver's onSettled): until then the sheet is still rendered,
+        // sliding back down the way it came (principle 2 — the return
+        // trip retraces the arrival).
+        sheetClosing = true
+        sheetSpringDriver().retarget(sheetHeightPx())
     }
 
     // ---------- import ----------
@@ -654,7 +948,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             val snap = library.snapshot()
             mainHandler.post {
                 snapshot = snap
-                render()
+                scheduleRender()
             }
         }
     }
@@ -865,7 +1159,17 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (sheetOpen) render()
+            // OP-06: the artwork scale animation starts HERE, in the
+            // state-change callback — renderSheet() picks the previous
+            // resting scale up and animates from it. (Through v0.9.0
+            // the animation lived in the polling loop, where the
+            // listener's own rebuild had already replaced the artwork
+            // at its final scale — the breath was implemented but never
+            // actually seen.)
+            if (sheetOpen) {
+                artScaleFrom = if (isPlaying) 0.86f else 1f
+                scheduleRender()
+            }
             if (!isPlaying) saveResumeNow()
         }
 
@@ -890,7 +1194,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             syncQueueFromPlayer()
             lastLrcIndex = -2 // new song: recompute the sung line
             updateWidgetTitle()
-            render()
+            scheduleRender()
         }
 
         override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
@@ -905,11 +1209,19 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             // — the player just stopped, the UI kept showing the
             // song, and pressing play did nothing. Surface it, and
             // move on to the next queued song when there is one.
-            Toast.makeText(
-                this@MainActivity,
-                "このファイルは再生できませんでした",
-                Toast.LENGTH_LONG,
-            ).show()
+            // OP-03: when the parallel preflight already reported this
+            // exact file as missing, its message is the clearer one —
+            // don't stack this one on top of it.
+            val erroredId = activePlayer()?.currentMediaItem?.mediaId
+            if (erroredId != null && erroredId == notFoundVersionId) {
+                notFoundVersionId = null
+            } else {
+                Toast.makeText(
+                    this@MainActivity,
+                    "このファイルは再生できませんでした",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
             val c = activePlayer() ?: return
             if (c.hasNextMediaItem()) {
                 c.seekToNextMediaItem()
@@ -931,46 +1243,48 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      */
     private fun requestPlaySong(songId: String) {
         val snap = snapshot ?: return
-        chosenVersion(snap, songId)?.let { currentVersionId = it.id }
+        val version = chosenVersion(snap, songId)
+        version?.let { currentVersionId = it.id }
         render()
         lastPlayRequestSongId = songId
-        // Preflight on the io thread: a file deleted/moved after import
-        // used to fail inside the player with nothing on screen. Check
-        // the chosen version's URI is openable first, and say so when not.
-        io.execute {
-            val version = snapshot?.let { chosenVersion(it, songId) }
-            val playable = version != null && isUriPlayable(version.uri)
-            // #35: pull the jacket now (io thread) so the media item
-            // built for this play already carries it into the
-            // notification; the bitmap also feeds the sheet / mini tile.
-            if (version != null) {
-                val bmp = EmbeddedArtwork.bitmap(
-                    EmbeddedArtwork.extract(this, version.id, version.uri)
-                )
-                if (bmp != null) {
-                    mainHandler.post {
-                        artworkBitmaps[version.id] = bmp
-                        artworkAttempted += version.id
-                    }
-                }
-            }
-            mainHandler.post {
-                // A newer tap supersedes this request.
-                if (destroyed || lastPlayRequestSongId != songId) return@post
-                if (!playable) {
+        // OP-03: the play request goes out NOW, on this tap. Through
+        // v0.9.0 it waited in line behind the file-existence check AND
+        // the jacket extraction on the single io thread — which a
+        // running Downloads scan could delay further — so the sound
+        // started measurably after the tap. The check and the artwork
+        // are decoration beside the main act; they now run BESIDE the
+        // request (own executor), never in front of it.
+        // Once the fallback owns playback, requests never go back
+        // to the session funnel (no retries, no double playback).
+        if (fallback.routeForPlay() == FallbackState.Route.LOCAL) {
+            startFallbackPlayback(songId, announce = false)
+        } else {
+            applyGateActions(gate.requestPlay(songId))
+        }
+        if (version != null) {
+            // The jacket lands when it lands; the sheet / mini player
+            // swap it in on arrival (ensureArtwork re-renders).
+            ensureArtwork(version.id)
+            // The existence check, in parallel: a file deleted/moved
+            // after import must still be reported honestly — but as a
+            // follow-up, not a gate. If the player has already taken
+            // the song and the file turns out to be gone, stop it and
+            // say why; if the player errors first, its own path (with
+            // the not-found suppression) covers it.
+            playIo.execute {
+                if (isUriPlayable(version.uri)) return@execute
+                mainHandler.post {
+                    // A newer tap supersedes this request.
+                    if (destroyed || lastPlayRequestSongId != songId) return@post
+                    val c = activePlayer() ?: return@post
+                    if (c.currentMediaItem?.mediaId != version.id) return@post
+                    notFoundVersionId = version.id
+                    c.stop()
                     Toast.makeText(
                         this@MainActivity,
                         "ファイルが見つかりませんでした（削除・移動された可能性があります）",
                         Toast.LENGTH_LONG,
                     ).show()
-                    return@post
-                }
-                // Once the fallback owns playback, requests never go back
-                // to the session funnel (no retries, no double playback).
-                if (fallback.routeForPlay() == FallbackState.Route.LOCAL) {
-                    startFallbackPlayback(songId, announce = false)
-                } else {
-                    applyGateActions(gate.requestPlay(songId))
                 }
             }
         }
@@ -1148,26 +1462,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 val c = activePlayer()
                 if (c != null) {
                     miniPlayView?.text = if (c.isPlaying) "❚❚" else "▶"
-                    if (c.isPlaying != lastPollPlaying) {
-                        lastPollPlaying = c.isPlaying
-                        // Artwork breathes with playback: full size while
-                        // playing, settled smaller when paused.
-                        if (sheetOpen) {
-                            val target = if (c.isPlaying) 1f else 0.86f
-                            sheetFrame.findViewWithTag<View>("artwork")?.animate()
-                                ?.scaleX(target)?.scaleY(target)
-                                ?.setDuration(450)
-                                ?.setInterpolator(android.view.animation.OvershootInterpolator(0.7f))
-                                ?.start()
-                        }
-                    }
                 }
                 if (c != null && sheetOpen) {
                     val seek = sheetFrame.findViewWithTag<SeekBar>("seek")
                     val remain = sheetFrame.findViewWithTag<TextView>("remain")
                     val elapsed = sheetFrame.findViewWithTag<TextView>("elapsed")
                     val play = sheetFrame.findViewWithTag<TextView>("playbtn")
-                    if (seek != null && !seek.isPressed) {
+                    val dragging = seek?.isPressed == true
+                    if (seek != null && !dragging) {
                         // The bar's max starts from the stored metadata
                         // duration, which can be 0 or stale for real files;
                         // sync it to the player's actual duration.
@@ -1175,11 +1477,17 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                         if (dur > 0 && seek.max != dur.toInt()) seek.max = dur.toInt()
                         seek.progress = c.currentPosition.toInt()
                     }
-                    if (remain != null) {
-                        val left = (c.duration - c.currentPosition).coerceAtLeast(0)
-                        remain.text = "-${Ui.formatDuration(left)}"
+                    // OP-11: while the user is dragging, the labels are
+                    // driven by the drag itself (see the seek listener
+                    // in Screens.playerSheet) — the poll must not
+                    // overwrite them with the player's position.
+                    if (!dragging) {
+                        if (remain != null) {
+                            val left = (c.duration - c.currentPosition).coerceAtLeast(0)
+                            remain.text = "-${Ui.formatDuration(left)}"
+                        }
+                        if (elapsed != null) elapsed.text = Ui.formatDuration(c.currentPosition)
                     }
-                    if (elapsed != null) elapsed.text = Ui.formatDuration(c.currentPosition)
                     if (play != null) play.text = if (c.isPlaying) "❚❚" else "▶"
                     val now = System.currentTimeMillis()
                     if (c.isPlaying && now - lastResumeSaveMs > 5_000) {
@@ -1187,7 +1495,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                         saveResumeNow()
                     }
                 }
-                mainHandler.postDelayed(this, 500)
+                // OP-06: 100ms, not 500ms — at half a second the seek
+                // bar advanced in visible steps and the clock lagged
+                // behind the music. The updates here are local (seek,
+                // labels, one glyph), so the finer grain is cheap; the
+                // artwork animation that used to hide in this loop has
+                // moved to the play-state listener, where it fires.
+                mainHandler.postDelayed(this, POLL_MS)
             }
         })
     }
@@ -1245,7 +1559,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             if (bmp != null) {
                 mainHandler.post {
                     artworkBitmaps[versionId] = bmp
-                    if (!destroyed) render()
+                    if (!destroyed) scheduleRender()
                 }
             }
         }
@@ -1794,5 +2108,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         /** After issuing play, sound must be on its way within this
          *  window or the user is told (PlaybackRules.startStalled). */
         const val START_WATCHDOG_MS = 2_500L
+
+        /** Position polling grain (OP-06): fine enough that the seek
+         *  bar flows instead of stepping. */
+        const val POLL_MS = 100L
+
+        /** Search render debounce (OP-07): keystrokes inside this
+         *  window coalesce into one trailing rebuild. */
+        const val SEARCH_DEBOUNCE_MS = 120L
     }
 }
