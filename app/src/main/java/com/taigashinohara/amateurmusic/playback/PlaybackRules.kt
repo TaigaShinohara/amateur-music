@@ -52,6 +52,26 @@ object PlaybackRules {
     }
 
     /**
+     * Plan for switching to another version of the same song.
+     * Preserves both the seek position (clamped to the target version's
+     * duration when known) and the current play/pause state ([playWhenReady])
+     * so switching versions while paused never auto-starts playback.
+     */
+    data class VersionSwitchPlan(
+        val positionMs: Long,
+        val playWhenReady: Boolean,
+    )
+
+    fun versionSwitchPlan(
+        positionMs: Long,
+        newDurationMs: Long,
+        playWhenReady: Boolean,
+    ): VersionSwitchPlan = VersionSwitchPlan(
+        positionMs = switchPosition(positionMs, newDurationMs),
+        playWhenReady = playWhenReady,
+    )
+
+    /**
      * Target of a ±seconds seek (baseline check #4, v0.9.0): the position
      * shifted by [deltaMs], clamped into the track — never before 0 and
      * never at/past the end (seeking onto the very end reads as "the

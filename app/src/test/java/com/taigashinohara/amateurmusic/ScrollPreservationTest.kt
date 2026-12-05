@@ -83,8 +83,8 @@ class ScrollPreservationTest {
         sv!!.scrollTo(0, 80)
         assertTrue("shelf actually scrolled (scrollY=${sv.scrollY})", sv.scrollY == 80)
         // A state change that re-renders: re-tap the active filter chip.
-        val chip = findText(root, "最近作った")
-        assertTrue("recent chip exists", chip != null)
+        val chip = findText(root, "すべて")
+        assertTrue("all chip exists", chip != null)
         chip!!.performClick()
         shadowOf(Looper.getMainLooper()).idle()
         val rebuilt = findScrollView(root)

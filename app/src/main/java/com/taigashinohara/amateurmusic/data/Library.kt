@@ -110,22 +110,29 @@ class Library(private val dao: LibraryDao) {
             val target = snap.song(targetSongId) ?: return
             songId = targetSongId
             label = "v${(target.versions.mapNotNull { labelNumber(it.label) }.maxOrNull() ?: 0) + 1}"
-            if (item.lyrics.isNotEmpty() || item.prompt.isNotEmpty()) {
+            if (item.lyrics.isNotEmpty() || item.prompt.isNotEmpty() || item.service.isNotEmpty() || item.model.isNotEmpty()) {
                 dao.updateSong(
                     target.song.copy(
                         lyrics = item.lyrics.ifEmpty { target.song.lyrics },
                         prompt = item.prompt.ifEmpty { target.song.prompt },
+                        service = item.service.ifEmpty { target.song.service },
+                        model = item.model.ifEmpty { target.song.model },
                     ).toEntity()
                 )
             }
         } else {
+            val resolvedTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+                ?: item.title.trim().takeIf { it.isNotEmpty() }
+                ?: Bundler.displayTitle(item.fileName)
             val song = Song(
                 id = "song-" + UUID.randomUUID().toString(),
-                title = title ?: Bundler.displayTitle(item.fileName),
+                title = resolvedTitle,
                 baseKey = Bundler.baseKey(item.fileName),
                 createdAtMs = item.dateMs,
                 lyrics = item.lyrics,
                 prompt = item.prompt,
+                service = item.service,
+                model = item.model,
             )
             dao.upsertSong(song.toEntity())
             songId = song.id
@@ -171,6 +178,11 @@ class Library(private val dao: LibraryDao) {
                 fileName = version.fileName,
                 durationMs = version.durationMs,
                 dateMs = owner.song.createdAtMs,
+                lyrics = owner.song.lyrics,
+                prompt = owner.song.prompt,
+                title = owner.song.title,
+                service = owner.song.service,
+                model = owner.song.model,
             ).toEntity()
         )
         return true
@@ -212,9 +224,24 @@ class Library(private val dao: LibraryDao) {
         return changed
     }
 
-    fun setPendingText(pendingId: String, lyrics: String, prompt: String) {
+    fun setPendingText(
+        pendingId: String,
+        lyrics: String,
+        prompt: String,
+        title: String? = null,
+        service: String? = null,
+        model: String? = null,
+    ) {
         val item = dao.pending().firstOrNull { it.id == pendingId } ?: return
-        dao.updatePending(item.copy(lyrics = lyrics, prompt = prompt))
+        dao.updatePending(
+            item.copy(
+                lyrics = lyrics,
+                prompt = prompt,
+                title = title ?: item.title,
+                service = service ?: item.service,
+                model = model ?: item.model,
+            )
+        )
     }
 
     fun setStarred(songId: String, starred: Boolean) {
@@ -286,6 +313,13 @@ class Library(private val dao: LibraryDao) {
         dao.addIgnoredUri(item.uri)
         dao.deletePending(pendingId)
     }
+
+    /** Number of URIs currently blocked from re-import (deleted songs & discarded inbox items). */
+    fun ignoredCount(): Int = dao.ignoredUris().size
+
+    /** Clears the ignore list so previously deleted/discarded files can be re-imported
+     *  on the next scan. Returns the number of cleared URIs. */
+    fun clearIgnored(): Int = dao.clearIgnoredUris()
 
     /** Record one play for the history (baseline check #23). */
     fun recordPlay(songId: String, versionId: String, atMs: Long) {

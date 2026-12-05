@@ -46,6 +46,9 @@ data class PendingEntity(
     val suggestedSongId: String?,
     val lyrics: String,
     val prompt: String,
+    val title: String = "",
+    val service: String = "",
+    val model: String = "",
 )
 
 data class ResumeEntity(
@@ -91,6 +94,7 @@ interface LibraryDao {
      *  deleted — see Library.deleteSong for the reasoning. */
     fun ignoredUris(): Set<String>
     fun addIgnoredUri(uri: String)
+    fun clearIgnoredUris(): Int
 
     /**
      * Runs [block] as one write batch (OP-10): a multi-row operation
@@ -243,6 +247,16 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
         if (ignored.add(uri)) persist()
     }
 
+    @Synchronized
+    override fun clearIgnoredUris(): Int {
+        val count = ignored.size
+        if (count > 0) {
+            ignored.clear()
+            persist()
+        }
+        return count
+    }
+
     private fun persist() {
         if (batchDepth > 0) return // the batch's exit writes once (OP-10)
         val f = file ?: return
@@ -281,7 +295,8 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
                     .put("id", it.id).put("uri", it.uri).put("fileName", it.fileName)
                     .put("durationMs", it.durationMs).put("dateMs", it.dateMs)
                     .put("suggestedSongId", it.suggestedSongId ?: JSONObject.NULL)
-                    .put("lyrics", it.lyrics).put("prompt", it.prompt))
+                    .put("lyrics", it.lyrics).put("prompt", it.prompt)
+                    .put("title", it.title).put("service", it.service).put("model", it.model))
             }
         })
         resume?.let {
@@ -330,6 +345,7 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
                 o.getLong("durationMs"), o.getLong("dateMs"),
                 if (o.isNull("suggestedSongId")) null else o.optString("suggestedSongId"),
                 o.optString("lyrics"), o.optString("prompt"),
+                o.optString("title"), o.optString("service"), o.optString("model"),
             )
         }
         root.optJSONObject("resume")?.let {
@@ -364,6 +380,6 @@ fun SongEntity.toModel() = Song(id, title, baseKey, createdAtMs, starred, heard,
 fun Song.toEntity() = SongEntity(id, title, baseKey, createdAtMs, starred, heard, lyrics, prompt, service, model)
 fun VersionEntity.toModel() = SongVersion(id, songId, label, uri, fileName, durationMs, format)
 fun SongVersion.toEntity() = VersionEntity(id, songId, label, uri, fileName, durationMs, format)
-fun PendingEntity.toModel() = PendingItem(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt)
-fun PendingItem.toEntity() = PendingEntity(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt)
+fun PendingEntity.toModel() = PendingItem(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt, title, service, model)
+fun PendingItem.toEntity() = PendingEntity(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt, title, service, model)
 fun HistoryEntity.toModel() = PlayHistoryEntry(songId, versionId, playedAtMs)

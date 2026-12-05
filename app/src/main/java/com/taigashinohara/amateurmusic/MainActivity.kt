@@ -2,21 +2,30 @@ package com.taigashinohara.amateurmusic
 
 import android.Manifest
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -26,6 +35,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -45,10 +55,12 @@ import com.taigashinohara.amateurmusic.data.LibrarySnapshot
 import com.taigashinohara.amateurmusic.data.MediaStoreScanner
 import com.taigashinohara.amateurmusic.data.PendingItem
 import com.taigashinohara.amateurmusic.data.SampleData
+import com.taigashinohara.amateurmusic.data.ScannedFile
 import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongVersion
 import com.taigashinohara.amateurmusic.playback.FallbackState
 import com.taigashinohara.amateurmusic.playback.Lrc
+import com.taigashinohara.amateurmusic.playback.LrcLine
 import com.taigashinohara.amateurmusic.playback.PlaybackGate
 import com.taigashinohara.amateurmusic.playback.PlaybackRules
 import com.taigashinohara.amateurmusic.playback.PlaybackService
@@ -56,6 +68,7 @@ import com.taigashinohara.amateurmusic.playback.QueueState
 import com.taigashinohara.amateurmusic.playback.SleepTimer
 import com.taigashinohara.amateurmusic.ui.HistoryEntryView
 import com.taigashinohara.amateurmusic.ui.Motion
+import com.taigashinohara.amateurmusic.ui.PlayPauseDrawable
 import com.taigashinohara.amateurmusic.ui.QueueEntryView
 import com.taigashinohara.amateurmusic.ui.ScreenCallbacks
 import com.taigashinohara.amateurmusic.ui.Screens
@@ -66,8 +79,10 @@ import com.taigashinohara.amateurmusic.ui.ShelfQuery
 import com.taigashinohara.amateurmusic.ui.ShelfSort
 import com.taigashinohara.amateurmusic.ui.Ui
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 class MainActivity : ComponentActivity(), ScreenCallbacks {
 
@@ -88,14 +103,20 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     /** Player sheet segment: 0 歌詞 / 1 つぎ / 2 生成情報 (v0.9.0). */
     private var sheetTab = 0
     private var currentVersionId: String? = null
-    private var sleepMinutes: Int? = null
+    private var sleepDeadlineMs: Long? = null
+    private var sleepEndOfTrack = false
     private var lastResumeSaveMs = 0L
 
     // v0.9.0 (baseline check): search / sort / queue / transport state.
     private var searchOpen = false
     private var searchQuery = ""
+    private var justOpenedSearch = false
     private var sort = ShelfSort.NEWEST
     private var playbackSpeed = 1.0f
+    private var lastHasAudioPermission = false
+    /** Lightweight preview player for 「入れる」 cards (never overlaps main player). */
+    private var auditionPlayer: ExoPlayer? = null
+    private var auditioningPendingId: String? = null
     /** The play queue as an explicit model (QueueState), mirrored to the
      *  player with primitive ops and persisted for restart restore. */
     private val queue = QueueState()
@@ -104,9 +125,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      *  thread; the color tile stays until one lands. */
     private val artworkBitmaps = mutableMapOf<String, android.graphics.Bitmap>()
     private val artworkAttempted = mutableSetOf<String>()
-    /** Last highlighted LRC line, so the polling loop re-renders the
-     *  sheet only when the sung line actually changes (#36). */
+    /** Last highlighted LRC line, so the polling loop updates highlight
+     *  and scrolls only when the sung line actually changes (#36). */
     private var lastLrcIndex = -2
+    private var cachedLrcKey: String? = null
+    private var cachedLrcLines: List<LrcLine>? = null
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
@@ -145,7 +168,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private lateinit var miniPlayer: LinearLayout
     /** Full-screen overlay holding the expanded player sheet. */
     private lateinit var sheetFrame: FrameLayout
-    private var miniPlayView: TextView? = null
+    private var miniPlayView: ImageView? = null
+    private var miniPlayShowingPlaying: Boolean? = null
+    private var sheetPlayShowingPlaying: Boolean? = null
     private var miniVisible = false
 
     // --- operability v1 (v0.10.0) state --------------------------------
@@ -197,9 +222,19 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        prefs().edit().putBoolean("permissionAsked", true).apply()
+        prefs().edit()
+            .putBoolean("permissionAsked", true)
+            .putBoolean("permissionSystemRequested", true)
+            .apply()
+        lastHasAudioPermission = granted
         if (granted) scanAndRefresh()
         refresh()
+    }
+
+    private val openDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) importPickedAudioUri(uri)
     }
 
     private val mediaObserver = object : ContentObserver(mainHandler) {
@@ -212,6 +247,12 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Ui.applyTheme(this)
+        // Ensure status bar and nav bar icons match light/dark theme cleanly.
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !Ui.isDark()
+            isAppearanceLightNavigationBars = !Ui.isDark()
+        }
+        lastHasAudioPermission = hasAudioPermission()
         library = Library(LibraryStore.create(this))
         // Rotation recreates the activity; without this the selected tab and
         // a running sleep timer silently reset (playback audit, v0.5.0).
@@ -220,14 +261,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             tab = savedInstanceState.getInt("tab", 0).coerceIn(0, 1)
             sheetOpen = savedInstanceState.getBoolean("sheetOpen", false)
             sheetTab = savedInstanceState.getInt("sheetTab", 0).coerceIn(0, 2)
-            val mins = savedInstanceState.getInt("sleepMinutes", -1)
-            sleepMinutes = if (mins > 0) mins else null
-            sleepMinutes?.let { m ->
-                // Re-arm for the full length from now: the pre-rotation
-                // elapsed time is not tracked.
-                val delay = SleepTimer.deadlineMs(System.currentTimeMillis(), m) -
-                    System.currentTimeMillis()
-                mainHandler.postDelayed(sleepRunnable, delay)
+            sleepEndOfTrack = savedInstanceState.getBoolean("sleepEndOfTrack", false)
+            val deadline = savedInstanceState.getLong("sleepDeadlineMs", -1L)
+            if (deadline > System.currentTimeMillis()) {
+                sleepDeadlineMs = deadline
+                mainHandler.postDelayed(sleepRunnable, deadline - System.currentTimeMillis())
             }
         }
 
@@ -247,8 +285,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         tabBar = buildTabBar()
         root.addView(tabBar)
         // The expanded player sheet is the topmost layer: it covers the
-        // tabs and the mini player while open (Apple Music style).
-        sheetFrame = FrameLayout(this).apply {
+        // tabs and the mini player while open (Apple Music style) and
+        // supports smooth vertical drag-to-dismiss.
+        sheetFrame = SheetFrameLayout(this).apply {
             setBackgroundColor(Ui.BG)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
@@ -329,12 +368,24 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         scanAndRefresh()
     }
 
+    override fun onResume() {
+        super.onResume()
+        val nowGranted = hasAudioPermission()
+        if (nowGranted && !lastHasAudioPermission) {
+            lastHasAudioPermission = true
+            scanAndRefresh()
+        } else {
+            lastHasAudioPermission = nowGranted
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt("tab", tab)
         outState.putBoolean("sheetOpen", sheetOpen)
         outState.putInt("sheetTab", sheetTab)
-        outState.putInt("sleepMinutes", sleepMinutes ?: -1)
+        outState.putLong("sleepDeadlineMs", sleepDeadlineMs ?: -1L)
+        outState.putBoolean("sleepEndOfTrack", sleepEndOfTrack)
     }
 
     override fun onDestroy() {
@@ -355,6 +406,8 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         // screen ends its playback (the session player is unaffected).
         localPlayer?.release()
         localPlayer = null
+        auditionPlayer?.release()
+        auditionPlayer = null
         io.shutdown()
         playIo.shutdown()
         super.onDestroy()
@@ -418,7 +471,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
     }
 
-    /** Dialog buttons in the app palette: red confirm, gray cancel.
+    /** Dialog buttons in the app palette: red confirm, gray cancel/neutral.
      *  DR-02: the confirm label uses the deeper text-red for contrast. */
     private fun android.app.AlertDialog.styleDialogButtons() {
         getButton(android.app.AlertDialog.BUTTON_POSITIVE)?.apply {
@@ -426,6 +479,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         }
         getButton(android.app.AlertDialog.BUTTON_NEGATIVE)?.setTextColor(Ui.MUTED)
+        getButton(android.app.AlertDialog.BUTTON_NEUTRAL)?.setTextColor(Ui.ACCENT_TEXT)
     }
 
     // ---------- rendering ----------
@@ -621,17 +675,23 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
         miniPlayer.addView(texts)
-        val play = Ui.text(
-            this, if (activePlayer()?.isPlaying == true) "❚❚" else "▶", 22f, Ui.TEXT, bold = true,
-        ).apply {
-            gravity = Gravity.CENTER
+        val playing = activePlayer()?.isPlaying == true
+        val play = ImageView(this).apply {
+            setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
+            contentDescription = if (playing) "一時停止" else "再生"
+            tag = "miniplaybtn"
             layoutParams = LinearLayout.LayoutParams(
                 Ui.dp(this@MainActivity, 52), ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setPadding(
+                Ui.dp(this@MainActivity, 14), Ui.dp(this@MainActivity, 10),
+                Ui.dp(this@MainActivity, 14), Ui.dp(this@MainActivity, 10),
             )
             setOnClickListener { onTogglePlayPause() }
         }
         Motion.pressable(play, -1)
         miniPlayView = play
+        miniPlayShowingPlaying = playing
         miniPlayer.addView(play)
     }
 
@@ -652,25 +712,38 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             contentScrollY[renderedTab] = it.scrollY
         }
         contentFrame.removeAllViews()
+        if (tab != 1 && auditioningPendingId != null) {
+            stopAudition()
+        }
+        val focusSearchNow = searchHadFocus || justOpenedSearch
+        justOpenedSearch = false
+        val currentSongId = currentVersionId?.let { snap.version(it)?.songId }
         val view = when (tab) {
             0 -> Screens.shelf(
                 this, snap, filter,
                 permissionAsked = prefs().getBoolean("permissionAsked", false),
                 hasPermission = hasAudioPermission(),
-                // R1: resume card and mini player would show the same
-                // song twice on one screen once it is the loaded one.
-                // While searching, the card also steps aside: the query
-                // is the screen's one subject then.
+                // Hide the 「続きから」 card while searching, while the mini
+                // player is already showing the same song, or on fresh launch
+                // before any playback has occurred.
                 hideResumeCard = searchQuery.isNotBlank() ||
-                    (snap.resume != null && snap.resume.songId == loadedSongId),
+                    (snap.resume != null && (
+                        snap.resume.songId == loadedSongId ||
+                            snap.resume.songId == currentSongId ||
+                            snap.resume.positionMs <= 0L
+                        )),
                 searchOpen = searchOpen,
                 searchQuery = searchQuery,
-                searchFocus = searchHadFocus,
+                searchFocus = focusSearchNow,
                 searchSelection = searchSelStart,
                 sort = sort,
                 onSearchToggle = {
                     searchOpen = !searchOpen
-                    if (!searchOpen) searchQuery = ""
+                    if (searchOpen) {
+                        justOpenedSearch = true
+                    } else {
+                        searchQuery = ""
+                    }
                     render()
                 },
                 onSearchQuery = { q ->
@@ -701,7 +774,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 onFilter = { filter = it; render() },
                 cb = this,
             )
-            else -> Screens.inbox(this, snap, this)
+            else -> Screens.inbox(
+                this, snap, this,
+                auditioningPendingId = auditioningPendingId,
+                isAuditionPlaying = auditionPlayer?.isPlaying == true,
+            )
         }
         contentFrame.addView(view)
         renderedTab = tab
@@ -768,6 +845,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 sub = listOf(v?.label ?: "", v?.let { Ui.formatDuration(it.durationMs) } ?: "")
                     .filter { it.isNotEmpty() }.joinToString(" ・ "),
                 isCurrent = i == currentIndex,
+                queueIndex = i,
             )
         }
         val historyEntries = snap.history.take(HISTORY_ROWS).mapNotNull { h ->
@@ -780,16 +858,18 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
         // Timed lyrics (#36): parsed per render from the song's lyrics;
         // the current line follows the player's position.
-        val lrcLines = song?.let { Lrc.parse(it.lyrics) }
+        val lrcLines = song?.let { cachedLrcFor(it) }
         val lrcIndex = lrcLines?.let { Lrc.lineIndexAt(it, positionMs) } ?: -1
         val lrcIndexChanged = lrcIndex != lastLrcIndex
         lastLrcIndex = lrcIndex
+        val isPlayingNow = player?.isPlaying == true
+        sheetPlayShowingPlaying = isPlayingNow
         val audioManager = getSystemService(android.media.AudioManager::class.java)
         sheetFrame.addView(
             Screens.playerSheet(
                 this, snap,
                 currentVersionId = currentVersionId,
-                isPlaying = player?.isPlaying == true,
+                isPlaying = isPlayingNow,
                 // v0.6.0: the resume position is only shown when it belongs
                 // to the version on screen. Before, any song's player
                 // inherited the resume song's position (the field screenshot
@@ -797,7 +877,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 // made a never-started player look "loaded at 0:05".
                 positionMs = positionMs,
                 sheetTab = sheetTab,
-                sleepLabel = SleepTimer.label(sleepMinutes),
+                sleepLabel = SleepTimer.activeLabel(
+                    System.currentTimeMillis(), sleepDeadlineMs, sleepEndOfTrack,
+                ),
                 queueEntries = queueEntries,
                 historyEntries = historyEntries,
                 shuffleOn = player?.shuffleModeEnabled == true,
@@ -846,9 +928,18 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         // Keep the sung LRC line in view — but only when the line
         // actually changed, so the sheet's periodic refresh never fights
         // the user's own scrolling through the lyrics.
-        if (sheetTab == 0 && lrcLines != null && lrcIndex > 0 && lrcIndexChanged) {
+        if (sheetTab == 0 && lrcLines != null && lrcIndex >= 0 && lrcIndexChanged) {
             scrollLyricsToLine(lrcIndex)
         }
+    }
+
+    private fun cachedLrcFor(song: Song): List<LrcLine>? {
+        val key = "${song.id}:${song.lyrics.hashCode()}"
+        if (cachedLrcKey != key) {
+            cachedLrcKey = key
+            cachedLrcLines = Lrc.parse(song.lyrics)
+        }
+        return cachedLrcLines
     }
 
     /** Scrolls the sheet so LRC line [index] is visible (#36). The sheet
@@ -931,20 +1022,136 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         driver.retarget(0f)
     }
 
-    private fun closeSheet() {
+    private fun closeSheet(initialVelocity: Float = 0f) {
         if (!sheetOpen || sheetClosing) return
         Motion.haptic(sheetFrame, Motion.Haptic.TICK)
         if (!Motion.animationsEnabled(this)) {
             sheetOpen = false
+            sheetFrame.translationY = 0f
             render()
             return
         }
-        // The logical state flips when the spring lands (see the
-        // driver's onSettled): until then the sheet is still rendered,
-        // sliding back down the way it came (principle 2 — the return
-        // trip retraces the arrival).
         sheetClosing = true
-        sheetSpringDriver().retarget(sheetHeightPx())
+        val driver = sheetSpringDriver()
+        driver.spring.value = sheetFrame.translationY
+        driver.spring.velocity = initialVelocity
+        driver.retarget(sheetHeightPx())
+    }
+
+    /**
+     * Expanded player sheet container with smooth vertical drag-to-dismiss:
+     * intercepts downward drags when the inner ScrollView is at scrollY == 0
+     * or when starting from the top grabber/header area. Sheet follows the
+     * finger via translationY, dismisses past threshold or downward fling,
+     * otherwise springs back cleanly.
+     */
+    private inner class SheetFrameLayout(context: Context) : FrameLayout(context) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        private var startX = 0f
+        private var startY = 0f
+        private var startRawY = 0f
+        private var startTranslationY = 0f
+        private var canDrag = false
+        private var dragging = false
+        private var velocityTracker: VelocityTracker? = null
+
+        private fun innerScrollY(): Int = (getChildAt(0) as? ScrollView)?.scrollY ?: 0
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            if (!sheetOpen) return false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = ev.x
+                    startY = ev.y
+                    startRawY = ev.rawY
+                    startTranslationY = translationY
+                    val inTopHeader = ev.y <= paddingTop + Ui.dp(context, 72)
+                    canDrag = inTopHeader || innerScrollY() == 0
+                    dragging = false
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
+                    return false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(ev)
+                    val dx = ev.x - startX
+                    val dy = ev.y - startY
+                    if (!dragging && canDrag && dy > touchSlop && abs(dy) > abs(dx) &&
+                        (startY <= paddingTop + Ui.dp(context, 72) || innerScrollY() == 0)
+                    ) {
+                        dragging = true
+                        sheetClosing = false
+                        sheetDriver?.cancel()
+                        startRawY = ev.rawY
+                        startTranslationY = translationY
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        return true
+                    }
+                    return false
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+                    dragging = false
+                    canDrag = false
+                    return false
+                }
+            }
+            return false
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            if (!sheetOpen) return false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(ev)
+                    val dy = ev.rawY - startRawY
+                    if (!dragging && canDrag && dy > touchSlop) {
+                        dragging = true
+                        sheetClosing = false
+                        sheetDriver?.cancel()
+                        startRawY = ev.rawY
+                        startTranslationY = translationY
+                    }
+                    if (dragging) {
+                        translationY = (startTranslationY + (ev.rawY - startRawY)).coerceAtLeast(0f)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        velocityTracker?.addMovement(ev)
+                        velocityTracker?.computeCurrentVelocity(1000)
+                        val vy = velocityTracker?.yVelocity ?: 0f
+                        velocityTracker?.recycle()
+                        velocityTracker = null
+                        dragging = false
+                        canDrag = false
+                        val dismissThreshold = sheetHeightPx() * 0.22f
+                        val flingThreshold = Ui.dp(context, 350).toFloat()
+                        if (ev.actionMasked == MotionEvent.ACTION_UP &&
+                            (translationY > dismissThreshold || vy > flingThreshold)
+                        ) {
+                            closeSheet(vy.coerceAtLeast(0f))
+                        } else if (!Motion.animationsEnabled(context)) {
+                            translationY = 0f
+                        } else {
+                            val driver = sheetSpringDriver()
+                            driver.spring.value = translationY
+                            driver.spring.velocity = vy
+                            driver.retarget(0f)
+                        }
+                        return true
+                    }
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+                }
+            }
+            return super.onTouchEvent(ev)
+        }
     }
 
     // ---------- import ----------
@@ -988,7 +1195,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         for (action in actions) {
             when (action) {
                 PlaybackGate.Action.Connect -> startConnectAttempt()
-                is PlaybackGate.Action.Execute -> executePlaySong(action.songId)
+                is PlaybackGate.Action.Execute -> executePlaySong(action.songId, action.playWhenReady)
                 PlaybackGate.Action.ShowConnectError -> onSessionUnavailable()
             }
         }
@@ -1188,6 +1395,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (sleepEndOfTrack && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                sleepEndOfTrack = false
+                activePlayer()?.pause()
+                Toast.makeText(this@MainActivity, "スリープタイマーで停止しました", Toast.LENGTH_SHORT).show()
+            }
             mediaItem?.mediaId?.let { mediaId ->
                 currentVersionId = mediaId
                 snapshot?.version(mediaId)?.let { version ->
@@ -1209,6 +1421,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             lastLrcIndex = -2 // new song: recompute the sung line
             updateWidgetTitle()
             scheduleRender()
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (sleepEndOfTrack && playbackState == Player.STATE_ENDED) {
+                sleepEndOfTrack = false
+                scheduleRender()
+            }
         }
 
         override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
@@ -1256,6 +1475,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      * play() or ends in a visible error.
      */
     private fun requestPlaySong(songId: String) {
+        stopAudition()
         val snap = snapshot ?: return
         val version = chosenVersion(snap, songId)
         version?.let { currentVersionId = it.id }
@@ -1334,10 +1554,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      *  local fallback player once it has taken over). If the session
      *  player was expected but lost anyway, the request re-enters the
      *  funnel instead of being dropped. */
-    private fun executePlaySong(songId: String) {
+    private fun executePlaySong(songId: String, playWhenReady: Boolean = true) {
         val snap = snapshot ?: return
         val c = activePlayer() ?: run {
-            applyGateActions(gate.requestPlay(songId))
+            applyGateActions(gate.requestPlay(songId, playWhenReady))
             return
         }
         // Playlist = the list the user is looking at (baseline check
@@ -1367,7 +1587,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         c.setMediaItems(items, startIndex, startPos)
         c.setPlaybackSpeed(playbackSpeed)
         c.prepare()
-        c.play()
+        c.playWhenReady = playWhenReady
         // The queue model takes the same ids in the same order, and is
         // persisted so a restart can restore it (#16).
         queue.setAll(items.map { it.mediaId })
@@ -1381,7 +1601,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
         updateWidgetTitle(songId)
         render()
-        armStartWatchdog()
+        if (playWhenReady) armStartWatchdog()
     }
 
     /** Persists the queue model + current index for the restart
@@ -1474,27 +1694,23 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             override fun run() {
                 if (destroyed) return
                 val c = activePlayer()
-                if (c != null) {
-                    miniPlayView?.text = if (c.isPlaying) "❚❚" else "▶"
+                val playing = c?.isPlaying == true
+                if (c != null && miniPlayView != null && playing != miniPlayShowingPlaying) {
+                    miniPlayShowingPlaying = playing
+                    miniPlayView?.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
+                    miniPlayView?.contentDescription = if (playing) "一時停止" else "再生"
                 }
                 if (c != null && sheetOpen) {
                     val seek = sheetFrame.findViewWithTag<SeekBar>("seek")
                     val remain = sheetFrame.findViewWithTag<TextView>("remain")
                     val elapsed = sheetFrame.findViewWithTag<TextView>("elapsed")
-                    val play = sheetFrame.findViewWithTag<TextView>("playbtn")
+                    val play = sheetFrame.findViewWithTag<ImageView>("playbtn")
                     val dragging = seek?.isPressed == true
                     if (seek != null && !dragging) {
-                        // The bar's max starts from the stored metadata
-                        // duration, which can be 0 or stale for real files;
-                        // sync it to the player's actual duration.
                         val dur = c.duration
                         if (dur > 0 && seek.max != dur.toInt()) seek.max = dur.toInt()
                         seek.progress = c.currentPosition.toInt()
                     }
-                    // OP-11: while the user is dragging, the labels are
-                    // driven by the drag itself (see the seek listener
-                    // in Screens.playerSheet) — the poll must not
-                    // overwrite them with the player's position.
                     if (!dragging) {
                         if (remain != null) {
                             val left = (c.duration - c.currentPosition).coerceAtLeast(0)
@@ -1502,19 +1718,49 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                         }
                         if (elapsed != null) elapsed.text = Ui.formatDuration(c.currentPosition)
                     }
-                    if (play != null) play.text = if (c.isPlaying) "❚❚" else "▶"
+                    if (play != null && playing != sheetPlayShowingPlaying) {
+                        sheetPlayShowingPlaying = playing
+                        play.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
+                        play.contentDescription = if (playing) "一時停止" else "再生"
+                    }
+                    // Live sleep-timer countdown update while active.
+                    if (sleepDeadlineMs != null || sleepEndOfTrack) {
+                        sheetFrame.findViewWithTag<TextView>("sleeptimer")?.text =
+                            SleepTimer.activeLabel(System.currentTimeMillis(), sleepDeadlineMs, sleepEndOfTrack)
+                    }
+                    // Live LRC synced lyrics auto-follow: update highlight in-place
+                    // and smoothly scroll to the active line whenever it changes.
+                    if (sheetTab == 0) {
+                        val snap = snapshot
+                        val song = currentVersionId?.let { snap?.version(it) }?.let { snap?.song(it.songId) }?.song
+                        val lrcLines = song?.let { cachedLrcFor(it) }
+                        if (lrcLines != null) {
+                            val idx = Lrc.lineIndexAt(lrcLines, c.currentPosition)
+                            if (idx != lastLrcIndex) {
+                                lastLrcIndex = idx
+                                val box = sheetFrame.findViewWithTag<ViewGroup>("lyricsbox")
+                                if (box != null) {
+                                    for (i in 0 until box.childCount) {
+                                        val tv = box.getChildAt(i) as? TextView ?: continue
+                                        val active = i == idx
+                                        tv.setTextColor(if (active) Ui.TEXT else Ui.MUTED)
+                                        tv.setTypeface(
+                                            null,
+                                            if (active) android.graphics.Typeface.BOLD
+                                            else android.graphics.Typeface.NORMAL,
+                                        )
+                                    }
+                                    if (idx >= 0) scrollLyricsToLine(idx)
+                                }
+                            }
+                        }
+                    }
                     val now = System.currentTimeMillis()
                     if (c.isPlaying && now - lastResumeSaveMs > 5_000) {
                         lastResumeSaveMs = now
                         saveResumeNow()
                     }
                 }
-                // OP-06: 100ms, not 500ms — at half a second the seek
-                // bar advanced in visible steps and the clock lagged
-                // behind the music. The updates here are local (seek,
-                // labels, one glyph), so the finer grain is cheap; the
-                // artwork animation that used to hide in this loop has
-                // moved to the play-state listener, where it fires.
                 mainHandler.postDelayed(this, POLL_MS)
             }
         })
@@ -1597,6 +1843,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onTogglePlayPause() {
+        stopAudition()
         val c = activePlayer()
         if (c != null && c.mediaItemCount > 0) {
             if (c.isPlaying) {
@@ -1729,24 +1976,61 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         render()
     }
 
-    /**
-     * 次に再生 / あとで再生 (#15). Placement decision (also recorded in
-     * the delivery notes): the shelf row's LONG-PRESS menu. Rationale —
-     * the minimal audit removed every always-visible element that was
-     * not the shelf's one job (find and play); per-row buttons would
-     * re-add two controls to every row, while long-press is an existing
-     * pattern in this app (the resume-point save) and this action is
-     * rare and deliberate by nature. Tapping a row still plays at once.
-     */
+    override fun onQueueJump(index: Int) {
+        stopAudition()
+        val p = activePlayer() ?: return
+        if (index !in 0 until p.mediaItemCount) return
+        p.seekTo(index, 0L)
+        p.prepare()
+        p.play()
+        render()
+    }
+
     override fun onSongLongPress(songId: String) {
         val snap = snapshot ?: return
-        val song = snap.song(songId)?.song ?: return
+        val swv = snap.song(songId) ?: return
+        val song = swv.song
+        val starLabel = if (song.starred) "★ お気に入りを外す" else "★ お気に入りに入れる"
         AlertDialog.Builder(this)
             .setTitle(song.title)
-            .setItems(arrayOf("次に再生", "あとで再生")) { _, which ->
-                insertIntoQueue(songId, next = which == 0)
+            .setItems(arrayOf("次に再生", "あとで再生", starLabel, "共有")) { _, which ->
+                when (which) {
+                    0 -> insertIntoQueue(songId, next = true)
+                    1 -> insertIntoQueue(songId, next = false)
+                    2 -> onToggleStar(songId)
+                    3 -> shareSong(song, swv.versions.lastOrNull())
+                }
             }
-            .show()
+            .setNegativeButton("閉じる", null)
+            .show().apply { styleDialogButtons() }
+    }
+
+    private fun shareSong(song: Song, version: SongVersion?) {
+        try {
+            val uri = version?.uri?.let { Uri.parse(it) }
+            val intent = if (uri != null && uri.scheme == "content") {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "audio/*"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, song.title)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            } else {
+                val text = buildString {
+                    append(song.title)
+                    if (song.service.isNotBlank()) append(" (${song.service})")
+                    if (song.lyrics.isNotBlank()) append("\n\n").append(song.lyrics)
+                }
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, song.title)
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+            }
+            startActivity(Intent.createChooser(intent, "曲を共有"))
+        } catch (_: Exception) {
+            Toast.makeText(this, "共有できるアプリが見つかりませんでした", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun insertIntoQueue(songId: String, next: Boolean) {
@@ -1810,7 +2094,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 }
             }
             .setNegativeButton("やめる", null)
-            .show()
+            .show().apply { styleDialogButtons() }
     }
 
     override fun onDiscardPending(item: PendingItem) {
@@ -1822,13 +2106,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     "（安全のため、実ファイルの削除は行いません）"
             )
             .setPositiveButton("破棄する") { _, _ ->
+                if (auditioningPendingId == item.id) stopAudition()
                 io.execute {
                     library.discardPending(item.id)
                     mainHandler.post { if (!destroyed) refresh() }
                 }
             }
             .setNegativeButton("やめる", null)
-            .show()
+            .show().apply { styleDialogButtons() }
     }
 
     /** Sort picker (#20): a single-choice dialog from the shelf's sort
@@ -1846,36 +2131,37 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 dialog.dismiss()
                 render()
             }
-            .show()
+            .setNegativeButton("閉じる", null)
+            .show().apply { styleDialogButtons() }
     }
 
     override fun onSelectVersion(versionId: String) {
         val snap = snapshot ?: return
         val target = snap.version(versionId) ?: return
-        // Playback audit PB-02: the selection is recorded first, whether or
-        // not anything is playing yet. Before this fix, tapping a version
-        // chip before the first play (empty queue) did nothing at all —
-        // the chip never even lit up, and play then started the old
-        // version. The resume point now follows the selection, so the
-        // next play starts this version at the carried-over position.
-        val pos = activePlayer()?.currentPosition
+        val c = activePlayer()
+        val pos = c?.currentPosition
             ?: snap.resume?.takeIf { it.songId == target.songId }?.positionMs
             ?: 0L
-        // PB-07: never carry a position at/past the new version's end —
-        // seeking there ends playback instantly.
-        val clamped = PlaybackRules.switchPosition(pos, target.durationMs)
+        val plan = PlaybackRules.versionSwitchPlan(
+            positionMs = pos,
+            newDurationMs = target.durationMs,
+            playWhenReady = c?.playWhenReady == true,
+        )
         currentVersionId = versionId
-        io.execute { library.saveResume(target.songId, target.id, clamped) }
-        val c = activePlayer()
+        io.execute { library.saveResume(target.songId, target.id, plan.positionMs) }
         if (c != null && c.mediaItemCount > 0) {
-            // Swap the playing item only when the queue's current item is
-            // another version of the same song; otherwise the selection
-            // takes effect on the next play.
+            val currentIdx = c.currentMediaItemIndex
             val currentSongId = c.currentMediaItem?.mediaId?.let { snap.version(it)?.songId }
-            if (currentSongId == target.songId) {
-                mediaItem(versionId)?.let { item ->
-                    c.replaceMediaItem(c.currentMediaItemIndex, item)
-                    c.seekTo(clamped)
+            if (currentSongId == target.songId && currentIdx in 0 until c.mediaItemCount) {
+                mediaItem(versionId)?.let { replacement ->
+                    val updatedItems = (0 until c.mediaItemCount).map { i ->
+                        if (i == currentIdx) replacement else c.getMediaItemAt(i)
+                    }
+                    c.setMediaItems(updatedItems, currentIdx, plan.positionMs)
+                    c.playWhenReady = plan.playWhenReady
+                    c.prepare()
+                    queue.setAll(updatedItems.map { it.mediaId })
+                    persistQueue()
                 }
             }
         }
@@ -1896,30 +2182,52 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onSleepTimerTap() {
-        sleepMinutes = when (sleepMinutes) {
-            null -> SleepTimer.OPTIONS_MINUTES[0]
-            15 -> 30
-            30 -> 60
-            else -> null
-        }
-        mainHandler.removeCallbacks(sleepRunnable)
-        sleepMinutes?.let { mins ->
-            val delay = SleepTimer.deadlineMs(System.currentTimeMillis(), mins) - System.currentTimeMillis()
-            mainHandler.postDelayed(sleepRunnable, delay)
-        }
-        render()
+        val minutesList = SleepTimer.OPTIONS_MINUTES
+        val labels = (minutesList.map { "${it}分" } + listOf("この曲の終わり", "オフ")).toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("スリープタイマー")
+            .setItems(labels) { _, which ->
+                mainHandler.removeCallbacks(sleepRunnable)
+                when {
+                    which < minutesList.size -> {
+                        val mins = minutesList[which]
+                        val now = System.currentTimeMillis()
+                        val deadline = SleepTimer.deadlineMs(now, mins)
+                        sleepDeadlineMs = deadline
+                        sleepEndOfTrack = false
+                        mainHandler.postDelayed(sleepRunnable, (deadline - now).coerceAtLeast(0L))
+                    }
+                    which == minutesList.size -> {
+                        sleepDeadlineMs = null
+                        sleepEndOfTrack = true
+                    }
+                    else -> {
+                        sleepDeadlineMs = null
+                        sleepEndOfTrack = false
+                    }
+                }
+                render()
+            }
+            .setNegativeButton("やめる", null)
+            .show().apply { styleDialogButtons() }
     }
 
     private val sleepRunnable = Runnable {
         activePlayer()?.pause()
-        sleepMinutes = null
+        sleepDeadlineMs = null
+        sleepEndOfTrack = false
         if (sheetOpen) render()
     }
 
     // ---------- permission / onboarding ----------
 
     override fun onPermissionAllow() {
-        permissionLauncher.launch(audioPermission())
+        val systemRequested = prefs().getBoolean("permissionSystemRequested", false)
+        if (!systemRequested || shouldShowRequestPermissionRationale(audioPermission())) {
+            permissionLauncher.launch(audioPermission())
+        } else {
+            showPermissionSettingsGuidanceDialog()
+        }
     }
 
     override fun onPermissionLater() {
@@ -1927,42 +2235,168 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         render()
     }
 
-    /** Gear on the shelf (MOCK_v1: 取り込み置き場の許可だけ). R2-02: even
-     *  after 「あとで」 or a denial, the permission flow stays reachable from
-     *  inside the app — re-request while the system still allows it, and
-     *  deep-link to the system settings once it no longer does. */
-    override fun onPermissionSettings() {
-        if (hasAudioPermission()) {
-            // Minimal audit W8/R12: the gear used to open a dialog whose
-            // whole content was a status sentence the user had to dismiss
-            // — a state check does not need a dialog. The gear is now
-            // only the re-permission / settings route; the enabled state
-            // gets a transient toast, and a *stopped* state is what the
-            // shelf's persistent row is for.
-            Toast.makeText(this, "取り込みは有効です", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val asked = prefs().getBoolean("permissionAsked", false)
-        if (!asked || shouldShowRequestPermissionRationale(audioPermission())) {
-            onPermissionAllow()
-        } else {
-            AlertDialog.Builder(this)
-                .setTitle("取り込みの設定")
-                .setMessage("取り込みの許可は端末の設定から有効にできます。「設定を開く」からアプリの許可を開いてください。")
-                .setPositiveButton("設定を開く") { _, _ ->
-                    try {
-                        startActivity(
-                            android.content.Intent(
-                                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                android.net.Uri.parse("package:$packageName"),
-                            )
+    private fun showPermissionSettingsGuidanceDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("取り込みの許可")
+            .setMessage("取り込みの許可は端末の設定から有効にできます。「設定を開く」からアプリの許可を開いてください。")
+            .setPositiveButton("設定を開く") { _, _ ->
+                try {
+                    startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName"),
                         )
-                    } catch (_: Exception) {
-                        // Settings deep link unavailable; the shelf row remains.
-                    }
+                    )
+                } catch (_: Exception) {
+                    // Settings deep link unavailable; the shelf row remains.
                 }
-                .setNegativeButton("やめる", null)
-                .show().apply { styleDialogButtons() }
+            }
+            .setNegativeButton("やめる", null)
+            .show().apply { styleDialogButtons() }
+    }
+
+    /** Gear on the shelf: shows privacy note, permission status/recovery,
+     *  manual file import (ACTION_OPEN_DOCUMENT), and ignored-song recovery. */
+    override fun onPermissionSettings() {
+        io.execute {
+            val ignored = library.ignoredCount()
+            mainHandler.post {
+                if (destroyed) return@post
+                val granted = hasAudioPermission()
+                val box = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(
+                        Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 12),
+                        Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 4),
+                    )
+                }
+                val statusText = if (granted) {
+                    "自動取り込みは有効です（Download / Recordings）"
+                } else {
+                    "自動取り込みは止まっています"
+                }
+                box.addView(Ui.text(this, statusText, Ui.TYPE_SUB, Ui.TEXT, bold = true))
+                box.addView(Ui.text(this, "端末内のみ保存・外部送信なし", Ui.TYPE_CAPTION, Ui.MUTED).apply {
+                    setPadding(0, Ui.dp(this@MainActivity, 4), 0, Ui.dp(this@MainActivity, 14))
+                })
+                var dialogRef: AlertDialog? = null
+                if (!granted) {
+                    box.addView(Ui.primaryButton(this, "自動取り込みを許可する") {
+                        dialogRef?.dismiss()
+                        onPermissionAllow()
+                    }, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = Ui.dp(this@MainActivity, 10) })
+                }
+                box.addView(Ui.secondaryButton(this, "ファイルを選んで追加") {
+                    dialogRef?.dismiss()
+                    try {
+                        openDocumentLauncher.launch(arrayOf("audio/*"))
+                    } catch (_: Exception) {
+                        Toast.makeText(this, "ファイル選択画面を開けませんでした", Toast.LENGTH_SHORT).show()
+                    }
+                }, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = Ui.dp(this@MainActivity, 10) })
+                if (ignored > 0) {
+                    box.addView(Ui.secondaryButton(this, "削除・破棄した曲を再取り込み（${ignored}件）") {
+                        dialogRef?.dismiss()
+                        io.execute {
+                            val cleared = library.clearIgnored()
+                            mainHandler.post {
+                                if (!destroyed) {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "${cleared}件の再取り込みを有効にしました",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                    scanAndRefresh()
+                                }
+                            }
+                        }
+                    }, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ))
+                }
+                dialogRef = AlertDialog.Builder(this)
+                    .setTitle("取り込みの設定")
+                    .setView(box)
+                    .setNegativeButton("閉じる", null)
+                    .show().apply { styleDialogButtons() }
+            }
+        }
+    }
+
+    private fun importPickedAudioUri(uri: Uri) {
+        io.execute {
+            val fileName = queryDisplayName(uri) ?: "imported_${System.currentTimeMillis()}.mp3"
+            var resolvedUri = uri.toString()
+            val persisted = try {
+                contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (!persisted) {
+                // Fallback: copy into app-private storage so playback stays
+                // valid even after the temporary SAF grant expires.
+                try {
+                    val dir = File(filesDir, "imported").apply { mkdirs() }
+                    val safeName = fileName.replace(Regex("[^A-Za-z0-9._\\-\\p{L}]"), "_")
+                    val dest = File(dir, "${UUID.randomUUID()}_$safeName")
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        dest.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    if (dest.exists() && dest.length() > 0L) {
+                        resolvedUri = Uri.fromFile(dest).toString()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to copy picked audio file", e)
+                }
+            }
+            val durationMs = extractDurationMs(Uri.parse(resolvedUri))
+            val scanned = ScannedFile(
+                uri = resolvedUri,
+                fileName = fileName,
+                titleMeta = null,
+                durationMs = durationMs,
+                dateMs = System.currentTimeMillis(),
+            )
+            val result = library.importScanned(listOf(scanned))
+            library.retireSamplesIfRealSongsExist()
+            mainHandler.post {
+                if (!destroyed) {
+                    val msg = if (result.addedSongs + result.addedVersions + result.addedPending > 0) {
+                        "「$fileName」を取り込みました"
+                    } else {
+                        "「$fileName」はすでに取り込まれています"
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    refresh()
+                }
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = try {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun extractDurationMs(uri: Uri): Long {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(this, uri)
+            mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        } catch (_: Exception) {
+            0L
+        } finally {
+            try { mmr.release() } catch (_: Exception) {}
         }
     }
 
@@ -2020,9 +2454,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             addView(service)
             addView(model)
         }
+        val scroll = ScrollView(this).apply { addView(box) }
         AlertDialog.Builder(this)
             .setTitle("曲名・歌詞・プロンプトを編集")
-            .setView(box)
+            .setView(scroll)
             .setPositiveButton("保存") { _, _ ->
                 io.execute {
                     library.renameSong(song.id, title.text.toString())
@@ -2043,28 +2478,39 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     // ---------- inbox ----------
 
     override fun onPastePending(item: PendingItem) {
-        val lyrics = EditText(this).apply {
-            hint = "歌詞"
-            setText(item.lyrics)
-            minLines = 3
+        fun field(hint: String, value: String, lines: Int) = EditText(this).apply {
+            this.hint = hint
+            setText(value)
+            minLines = lines
         }
-        val prompt = EditText(this).apply {
-            hint = "プロンプト"
-            setText(item.prompt)
-            minLines = 2
-        }
+        val title = field("曲名", item.title, 1)
+        val lyrics = field("歌詞", item.lyrics, 3)
+        val prompt = field("プロンプト", item.prompt, 2)
+        val service = field("サービス（例：Suno）", item.service, 1)
+        val model = field("モデル（例：v4）", item.model, 1)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(Ui.dp(this@MainActivity, 16), 0, Ui.dp(this@MainActivity, 16), 0)
+            addView(title)
             addView(lyrics)
             addView(prompt)
+            addView(service)
+            addView(model)
         }
+        val scroll = ScrollView(this).apply { addView(box) }
         AlertDialog.Builder(this)
-            .setTitle("歌詞・プロンプトを貼る")
-            .setView(box)
+            .setTitle("曲名・歌詞・プロンプトを入力")
+            .setView(scroll)
             .setPositiveButton("保存") { _, _ ->
                 io.execute {
-                    library.setPendingText(item.id, lyrics.text.toString(), prompt.text.toString())
+                    library.setPendingText(
+                        item.id,
+                        lyrics.text.toString(),
+                        prompt.text.toString(),
+                        title = title.text.toString(),
+                        service = service.text.toString(),
+                        model = model.text.toString(),
+                    )
                     mainHandler.post { refresh() }
                 }
             }
@@ -2073,12 +2519,90 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onResolvePending(item: PendingItem, targetSongId: String?) {
+        if (auditioningPendingId == item.id) stopAudition()
         io.execute {
             library.resolvePending(item.id, targetSongId)
             // Resolving a real file can be the moment the first real song
             // lands — the samples retire then too (F16).
             library.retireSamplesIfRealSongsExist()
             mainHandler.post { refresh() }
+        }
+    }
+
+    override fun onCopyText(label: String, text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(this, "${label}をコピーしました", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onAuditionPending(item: PendingItem) {
+        val existing = auditionPlayer
+        if (auditioningPendingId == item.id && existing != null) {
+            if (existing.isPlaying) {
+                existing.pause()
+            } else {
+                activePlayer()?.takeIf { it.isPlaying }?.pause()
+                if (existing.playbackState == Player.STATE_ENDED) {
+                    existing.seekTo(0L)
+                }
+                existing.play()
+            }
+            render()
+            return
+        }
+        activePlayer()?.takeIf { it.isPlaying }?.pause()
+        try {
+            val player = existing ?: ExoPlayer.Builder(this)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                        .build(),
+                    /* handleAudioFocus = */ true,
+                )
+                .build().also { p ->
+                    p.addListener(object : Player.Listener {
+                        override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            if (!destroyed) scheduleRender()
+                        }
+
+                        override fun onPlaybackStateChanged(playbackState: Int) {
+                            if (playbackState == Player.STATE_ENDED) {
+                                auditioningPendingId = null
+                                if (!destroyed) scheduleRender()
+                            }
+                        }
+
+                        override fun onPlayerError(error: PlaybackException) {
+                            auditioningPendingId = null
+                            if (!destroyed) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "このファイルは試聴できませんでした",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                scheduleRender()
+                            }
+                        }
+                    })
+                    auditionPlayer = p
+                }
+            auditioningPendingId = item.id
+            player.setMediaItem(MediaItem.fromUri(item.uri))
+            player.prepare()
+            player.play()
+            render()
+        } catch (_: Exception) {
+            auditioningPendingId = null
+            Toast.makeText(this, "試聴を開始できませんでした", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun stopAudition() {
+        auditioningPendingId = null
+        auditionPlayer?.let {
+            it.stop()
+            it.clearMediaItems()
         }
     }
 

@@ -16,15 +16,18 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -78,12 +81,18 @@ interface ScreenCallbacks {
     fun onQueueMove(index: Int, delta: Int)
     /** Queue row ✕ button (#14). */
     fun onQueueRemove(index: Int)
+    /** Queue row body tap: jump & play that item immediately. */
+    fun onQueueJump(index: Int)
     /** Delete the whole song from the app (#25; files stay on device). */
     fun onDeleteSong(song: Song)
     /** Discard an inbox item for good (#25; the file stays on device). */
     fun onDiscardPending(item: PendingItem)
     /** Crossfade on/off (#8); the service reads the pref live. */
     fun onCrossfadeToggle()
+    /** Copy lyrics or prompt text to clipboard with brief toast. */
+    fun onCopyText(label: String, text: String)
+    /** Tap-to-preview play/pause on an inbox pending card. */
+    fun onAuditionPending(item: PendingItem)
 }
 
 /** One queue row as the sheet renders it (#13). */
@@ -92,6 +101,7 @@ data class QueueEntryView(
     val title: String,
     val sub: String,
     val isCurrent: Boolean,
+    val queueIndex: Int = 0,
 )
 
 /** One play-history row as the sheet renders it (#23). */
@@ -253,8 +263,18 @@ object Ui {
         0xFF76708C.toInt(), // lavender gray
     )
 
-    fun artworkBaseColor(seed: String): Int =
-        ARTWORK_PALETTE[(seed.hashCode() and Int.MAX_VALUE) % ARTWORK_PALETTE.size]
+    fun artworkBaseColor(seed: String): Int {
+        // Murmur3 32-bit finalizer: mixes low bits so sequential IDs
+        // ("song-1", "song-2", ...) distribute across the full palette
+        // instead of clustering on the same color.
+        var h = seed.hashCode()
+        h = h xor (h ushr 16)
+        h *= 0x85ebca6b.toInt()
+        h = h xor (h ushr 13)
+        h *= 0xc2b2ae35.toInt()
+        h = h xor (h ushr 16)
+        return ARTWORK_PALETTE[(h and Int.MAX_VALUE) % ARTWORK_PALETTE.size]
+    }
 
     /** Blend [color] toward [target] by [t] (0 = color, 1 = target). */
     fun mix(color: Int, target: Int, t: Float): Int {
@@ -302,14 +322,21 @@ object Ui {
             setOnClickListener { onClick() }
         }
 
-    /** Light gray pill button (secondary action). */
+    /** Pill button (secondary action) with distinct surface & subtle border
+     *  so it reads clearly on both plain BG and grouped SURFACE cards. */
     fun secondaryButton(c: Context, label: String, onClick: () -> Unit): Button =
         Button(c).apply {
             text = label
             textSize = 15f
             setTextColor(TEXT)
             setTypeface(typeface, Typeface.BOLD)
-            background = card(c, RADIUS_PILL, CHIP)
+            val fill = if (dark) 0xFF2C2C2E.toInt() else 0xFFE5E5EA.toInt()
+            val stroke = if (dark) 0xFF48484A.toInt() else 0xFFD1D1D6.toInt()
+            background = GradientDrawable().apply {
+                setColor(fill)
+                setStroke(dp(c, 1).coerceAtLeast(1), stroke)
+                cornerRadius = dp(c, RADIUS_PILL).toFloat()
+            }
             setPadding(dp(c, 18), dp(c, 6), dp(c, 18), dp(c, 6))
             minimumHeight = dp(c, 48) // DR-03 touch target
             Motion.pressable(this, RADIUS_PILL)
@@ -421,7 +448,12 @@ object Screens {
                 setPadding(0, Ui.dp(c, 12), 0, 0)
             }
             row.addView(Ui.primaryButton(c, "許可する") { cb.onPermissionAllow() })
-            row.addView(Ui.secondaryButton(c, "あとで") { cb.onPermissionLater() })
+            row.addView(
+                Ui.secondaryButton(c, "あとで") { cb.onPermissionLater() },
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = Ui.dp(c, 8) },
+            )
             card.addView(row)
             col.addView(card, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -472,13 +504,19 @@ object Screens {
                 setPadding(Ui.dp(c, 14), 0, Ui.dp(c, 10), 0)
             }
             texts.addView(Ui.text(c, if (resume.positionMs > 0) "続きから" else "続き", 13f, Ui.ACCENT_TEXT, bold = true))
-            texts.addView(Ui.text(c, resumeSong.song.title, Ui.TYPE_HEADLINE, Ui.TEXT, bold = true))
+            texts.addView(Ui.text(c, resumeSong.song.title, Ui.TYPE_HEADLINE, Ui.TEXT, bold = true).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
             val meta = listOf(
                 Ui.formatDate(resumeSong.song.createdAtMs),
                 v?.let { Ui.formatDuration(it.durationMs) } ?: "",
                 Ui.firstLyricLine(resumeSong.song),
             ).filter { it.isNotEmpty() }.joinToString(" ・ ")
-            texts.addView(Ui.text(c, meta, 13f, Ui.MUTED))
+            texts.addView(Ui.text(c, meta, 13f, Ui.MUTED).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
             card.addView(texts)
             // Minimal audit O3/R7: the round ▶ button inside the card
             // duplicated the whole-card tap (and the shelf rows have no
@@ -498,12 +536,47 @@ object Screens {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, Ui.dp(c, 20), 0, Ui.dp(c, 10))
         }
-        chips.addView(Ui.chip(c, "最近作った", filter == ShelfFilter.RECENT) { onFilter(ShelfFilter.RECENT) })
-        chips.addView(Ui.chip(c, "★だけ", filter == ShelfFilter.STARRED) { onFilter(ShelfFilter.STARRED) })
-        chips.addView(Ui.chip(c, "まだ聞いてない", filter == ShelfFilter.UNHEARD) { onFilter(ShelfFilter.UNHEARD) })
-        col.addView(chips)
+        val chipGap = Ui.dp(c, 8)
+        fun chipParams(withEndGap: Boolean) = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { if (withEndGap) marginEnd = chipGap }
+        chips.addView(
+            Ui.chip(c, "すべて", filter == ShelfFilter.RECENT) { onFilter(ShelfFilter.RECENT) },
+            chipParams(true),
+        )
+        chips.addView(
+            Ui.chip(c, "★だけ", filter == ShelfFilter.STARRED) { onFilter(ShelfFilter.STARRED) },
+            chipParams(true),
+        )
+        chips.addView(
+            Ui.chip(c, "まだ聞いてない", filter == ShelfFilter.UNHEARD) { onFilter(ShelfFilter.UNHEARD) },
+            chipParams(false),
+        )
+        col.addView(HorizontalScrollView(c).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            addView(chips)
+        })
 
         if (searchOpen) {
+            val searchBar = LinearLayout(c).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = Ui.card(c, Ui.RADIUS_TILE, Ui.SURFACE)
+                setPadding(Ui.dp(c, 12), Ui.dp(c, 2), Ui.dp(c, 4), Ui.dp(c, 2))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = Ui.dp(c, 4) }
+            }
+            searchBar.addView(ImageView(c).apply {
+                setImageDrawable(SearchDrawable(Ui.MUTED))
+                contentDescription = "検索"
+                layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 20), Ui.dp(c, 20)).apply {
+                    marginEnd = Ui.dp(c, 8)
+                }
+            })
             val field = EditText(c).apply {
                 tag = "searchfield"
                 hint = "曲名・歌詞・プロンプトで検索"
@@ -514,11 +587,9 @@ object Screens {
                 textSize = Ui.TYPE_BODY
                 setTextColor(Ui.TEXT)
                 setHintTextColor(Ui.MUTED)
-                background = Ui.card(c, Ui.RADIUS_TILE, Ui.SURFACE)
-                setPadding(Ui.dp(c, 14), Ui.dp(c, 10), Ui.dp(c, 14), Ui.dp(c, 10))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = Ui.dp(c, 4) }
+                background = null
+                setPadding(0, Ui.dp(c, 10), 0, Ui.dp(c, 10))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 addTextChangedListener(object : TextWatcher {
                     override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, n: Int) {}
                     override fun onTextChanged(s: CharSequence?, a: Int, b: Int, n: Int) {}
@@ -526,19 +597,9 @@ object Screens {
                         onSearchQuery(s?.toString() ?: "")
                     }
                 })
-                // The host rebuilds this whole screen on every state
-                // change; while the user is typing, focus (and with it
-                // the keyboard) must land back in the new field or the
-                // second character has nowhere to go. The host passes
-                // searchFocus only when the field held focus before the
-                // rebuild, so unrelated renders never steal it.
                 if (searchFocus) {
                     post {
                         requestFocus()
-                        // OP-07: back to where the cursor was — mid-word
-                        // edits are possible now; before, every rebuild
-                        // forced it to the end and text could only be
-                        // erased and retyped.
                         setSelection(
                             if (searchSelection >= 0) {
                                 searchSelection.coerceIn(0, text.length)
@@ -546,16 +607,34 @@ object Screens {
                                 text.length
                             }
                         )
+                        val imm = c.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                        imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
                     }
                 }
             }
-            col.addView(field)
+            searchBar.addView(field)
+            if (searchQuery.isNotEmpty()) {
+                searchBar.addView(Ui.text(c, "×", 18f, Ui.MUTED, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    contentDescription = "検索をクリア"
+                    layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 40), Ui.dp(c, 40))
+                    Motion.pressable(this, -1)
+                    setOnClickListener {
+                        field.setText("")
+                        field.requestFocus()
+                    }
+                })
+            }
+            col.addView(searchBar)
         }
 
-        // Sort row (#20 + the #19 search toggle): one quiet line under
-        // the chips — search at the left end, the current order at the
-        // right. The sort choices live in the host's dialog, so the
-        // shelf gains no permanent controls beyond these two labels.
+        // The visible list is ShelfQuery's one definition (filter ->
+        // search -> sort); the play queue is built from the same list.
+        val visible = ShelfQuery.visible(snap, filter, searchQuery, sort)
+
+        // Sort row (#20 + the #19 search toggle + item count): one quiet
+        // line under the chips — search at the left end, item count in the
+        // middle, and the current order at the right.
         val sortRow = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -570,6 +649,11 @@ object Screens {
             Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { onSearchToggle() }
         })
+        val countLabel = if (searchQuery.isNotBlank()) "${visible.size}件ヒット" else "${visible.size}曲"
+        sortRow.addView(Ui.text(c, countLabel, Ui.TYPE_CAPTION, Ui.MUTED).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(Ui.dp(c, 8), 0, Ui.dp(c, 8), 0)
+        })
         sortRow.addView(View(c).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
@@ -582,9 +666,6 @@ object Screens {
         })
         col.addView(sortRow)
 
-        // The visible list is ShelfQuery's one definition (filter ->
-        // search -> sort); the play queue is built from the same list.
-        val visible = ShelfQuery.visible(snap, filter, searchQuery, sort)
         // DR-04: under RECENT the resume song already headlines the screen
         // in the 続き card (and in the mini player while it plays) — listing
         // it again directly underneath was the same song three times on one
@@ -605,23 +686,19 @@ object Screens {
                 col.addView(Ui.text(c, "ここにはまだ何もありません", 14f, Ui.MUTED))
             }
         } else {
-            // Section heading, Apple Music "Library" rhythm: bold header,
-            // then rows separated by hairlines that start at the artwork's
-            // right edge (text column), never under the artwork itself.
-            // DR-04 renamed the RECENT heading to 「新着」 (information the
-            // chip does not carry). Minimal audit I15/R5: the STARRED and
-            // UNHEARD headings only repeated the selected chip's wording,
-            // so they are gone entirely — only 「新着」 remains. While
-            // searching, the query itself is the heading's information,
-            // so no heading is added then either.
             if (filter == ShelfFilter.RECENT && searchQuery.isBlank()) {
-                col.addView(Ui.text(c, "新着", Ui.TYPE_TITLE, Ui.TEXT, bold = true).apply {
+                col.addView(Ui.text(c, sort.label, Ui.TYPE_TITLE, Ui.TEXT, bold = true).apply {
                     setPadding(0, Ui.dp(c, 16), 0, Ui.dp(c, 2))
                 })
             }
             val hairlinePx = (c.resources.displayMetrics.density * 0.5f).toInt().coerceAtLeast(1)
             listed.forEachIndexed { i, swv ->
-                col.addView(songRow(c, swv, cb))
+                val snippet = if (searchQuery.isNotBlank()) {
+                    ShelfQuery.matchSnippet(swv.song, searchQuery)
+                } else {
+                    null
+                }
+                col.addView(songRow(c, swv, cb, snippet))
                 if (i < listed.lastIndex) {
                     col.addView(View(c).apply {
                         setBackgroundColor(Ui.HAIRLINE)
@@ -655,8 +732,13 @@ object Screens {
         return sv
     }
 
-    /** Apple Music track row: rounded artwork + bold title + gray sub line. */
-    private fun songRow(c: Context, swv: SongWithVersions, cb: ScreenCallbacks): View {
+    /** Apple Music track row: rounded artwork + bold title + gray sub line + menu trigger. */
+    private fun songRow(
+        c: Context,
+        swv: SongWithVersions,
+        cb: ScreenCallbacks,
+        matchSnippet: String? = null,
+    ): View {
         val row = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -667,17 +749,7 @@ object Screens {
                 setBackgroundResource(ta.resourceId)
             }
             setOnClickListener { cb.onPlaySong(swv.song.id) }
-            // v0.9.0 (#15): long-press is where queue insertion lives —
-            // 次に再生／あとで再生. A tap stays "play now"; the long-press
-            // adds no always-visible element to the shelf, which is how
-            // it coexists with the minimal rules (decision recorded in
-            // the delivery log).
             setOnLongClickListener { v ->
-                // OP-09: the long-press menu has no visible affordance
-                // (the minimal rules forbid per-row buttons), so its
-                // existence is announced the moment it succeeds — the
-                // haptic confirms "something was caught" before the
-                // dialog appears, tying the dialog to this row's press.
                 Motion.haptic(v, Motion.Haptic.LONG_PRESS)
                 cb.onSongLongPress(swv.song.id)
                 true
@@ -686,32 +758,47 @@ object Screens {
         row.addView(Ui.artwork(c, swv.song.id, 52, Ui.RADIUS_TILE))
         val texts = Ui.column(c).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(Ui.dp(c, 12), 0, 0, 0)
+            setPadding(Ui.dp(c, 12), 0, Ui.dp(c, 6), 0)
         }
         val titleRow = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
         if (swv.song.starred) {
             titleRow.addView(Ui.text(c, "★ ", 16f, Ui.ACCENT, bold = true))
         }
-        titleRow.addView(Ui.text(c, swv.song.title, 16f, Ui.TEXT, bold = true))
+        titleRow.addView(Ui.text(c, swv.song.title, 16f, Ui.TEXT, bold = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
         texts.addView(titleRow)
         val sub = listOf(
             Ui.formatDate(swv.song.createdAtMs),
             swv.versions.firstOrNull()?.let { Ui.formatDuration(it.durationMs) } ?: "",
             Ui.firstLyricLine(swv.song),
         ).filter { it.isNotEmpty() }.joinToString(" ・ ")
-        texts.addView(Ui.text(c, sub, 13f, Ui.MUTED))
+        texts.addView(Ui.text(c, sub, 13f, Ui.MUTED).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        if (!matchSnippet.isNullOrBlank()) {
+            texts.addView(Ui.text(c, matchSnippet, Ui.TYPE_MICRO, Ui.ACCENT_TEXT).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+        }
         row.addView(texts)
-        // Minimal audit I5/R9: the row used to carry one badge per version
-        // label — on the row, only "there are N versions" is read; the
-        // individual labels live on the player sheet's chips (the one
-        // canonical place). Compressed to a single count badge. DR-02
-        // sizing/color is unchanged (12sp text-red on the pale tint).
         if (swv.versions.isNotEmpty()) {
             row.addView(Ui.text(c, "v×${swv.versions.size}", Ui.TYPE_MICRO, Ui.ACCENT_TEXT, bold = true).apply {
                 background = Ui.card(c, Ui.RADIUS_PILL, Ui.ACCENT_BG)
                 setPadding(Ui.dp(c, 7), Ui.dp(c, 3), Ui.dp(c, 7), Ui.dp(c, 3))
             })
         }
+        row.addView(Ui.text(c, "…", 18f, Ui.MUTED, bold = true).apply {
+            gravity = Gravity.CENTER
+            contentDescription = "曲メニュー"
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 40), Ui.dp(c, 48))
+            Motion.pressable(this, -1)
+            setOnClickListener { cb.onSongLongPress(swv.song.id) }
+        })
         return row
     }
 
@@ -858,15 +945,36 @@ object Screens {
         ).filter { it.isNotEmpty() }.joinToString(" ・ ")
         col.addView(Ui.text(c, subLine, Ui.TYPE_HEADLINE, Ui.MUTED))
 
-        // Version switch chips.
+        // Version switch chips: 8dp horizontal spacing inside a horizontal
+        // scroller so 5+ takes never clip, plus the active version's
+        // filename as a subtle subtitle for DTMers (inst / Mix2 / etc.).
         val vrow = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, Ui.dp(c, 14), 0, 0)
         }
-        for (v in swv.versions) {
-            vrow.addView(Ui.chip(c, v.label, v.id == current.id) { cb.onSelectVersion(v.id) })
+        val vGap = Ui.dp(c, 8)
+        swv.versions.forEachIndexed { i, v ->
+            vrow.addView(
+                Ui.chip(c, v.label, v.id == current.id) { cb.onSelectVersion(v.id) },
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { if (i < swv.versions.lastIndex) marginEnd = vGap },
+            )
         }
-        col.addView(vrow)
+        col.addView(HorizontalScrollView(c).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            addView(vrow)
+        })
+        if (current.fileName.isNotBlank()) {
+            col.addView(Ui.text(c, current.fileName, Ui.TYPE_MICRO, Ui.MUTED).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, Ui.dp(c, 6), 0, 0)
+            })
+        }
         // DR-10: the unbundle link used to sit here, between the version
         // chips and the scrubber, cutting the play flow in half. It now
         // lives with the other song-management action (edit) under the
@@ -970,12 +1078,11 @@ object Screens {
             ShuffleDrawable(if (shuffleOn) Ui.ACCENT else Ui.MUTED), "shuffle",
         ) { cb.onToggleShuffle() })
         transport.addView(skipButton(false) { cb.onPreviousTrack() })
-        transport.addView(Ui.text(c, if (isPlaying) "❚❚" else "▶", 46f, Ui.TEXT, bold = true).apply {
-            gravity = Gravity.CENTER
+        transport.addView(ImageView(c).apply {
+            setImageDrawable(PlayPauseDrawable(Ui.TEXT, isPlaying))
+            contentDescription = if (isPlaying) "一時停止" else "再生"
             layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 76), Ui.dp(c, 76))
-            // OP-04: the sheet's main actor had NO press answer at all
-            // through v0.9.0 — the single most-touched element on the
-            // screen. It gets the round ripple like its neighbors.
+            setPadding(Ui.dp(c, 18), Ui.dp(c, 18), Ui.dp(c, 18), Ui.dp(c, 18))
             Motion.pressable(this, -1)
             setOnClickListener { cb.onTogglePlayPause() }
             tag = "playbtn"
@@ -1055,6 +1162,7 @@ object Screens {
         // the transport — on the old tab screen it sat at the very bottom
         // of a long scroll, the deepest spot in the app.
         col.addView(Ui.text(c, sleepLabel, 15f, Ui.ACCENT_TEXT, bold = true).apply {
+            tag = "sleeptimer"
             gravity = Gravity.CENTER
             minimumHeight = Ui.dp(c, 48) // DR-03 touch target
             setPadding(0, Ui.dp(c, 6), 0, 0)
@@ -1062,9 +1170,11 @@ object Screens {
             setOnClickListener { cb.onSleepTimerTap() }
         })
 
-        // Info tabs as an Apple-style segmented control.
+        // Info tabs as an Apple-style segmented control (single-line,
+        // uniform pill height across all 3 segments).
         val tabs = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = Ui.card(c, Ui.RADIUS_TILE, Ui.CHIP)
             setPadding(Ui.dp(c, 3), Ui.dp(c, 3), Ui.dp(c, 3), Ui.dp(c, 3))
             layoutParams = LinearLayout.LayoutParams(
@@ -1074,11 +1184,11 @@ object Screens {
         fun segment(label: String, selected: Boolean, onClick: () -> Unit): TextView =
             Ui.text(c, label, 14f, if (selected) Ui.TEXT else Ui.MUTED, bold = selected).apply {
                 gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 if (selected) background = Ui.card(c, Ui.RADIUS_TILE, Ui.CARD)
-                setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 8))
-                // DR-03: 44dp minimum touch height inside the track.
-                minimumHeight = Ui.dp(c, 44)
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setPadding(Ui.dp(c, 6), 0, Ui.dp(c, 6), 0)
+                layoutParams = LinearLayout.LayoutParams(0, Ui.dp(c, 44), 1f)
                 Motion.pressable(this, Ui.RADIUS_TILE)
                 setOnClickListener { v ->
                     Motion.haptic(v, Motion.Haptic.TICK)
@@ -1087,19 +1197,62 @@ object Screens {
             }
         tabs.addView(segment("歌詞", sheetTab == 0) { cb.onSheetTab(0) })
         tabs.addView(segment("つぎ", sheetTab == 1) { cb.onSheetTab(1) })
-        tabs.addView(segment("プロンプト・生成情報", sheetTab == 2) { cb.onSheetTab(2) })
+        tabs.addView(segment("生成情報", sheetTab == 2) { cb.onSheetTab(2) })
         col.addView(tabs)
+
+        fun copyActionRow(label: String, textToCopy: String): LinearLayout =
+            LinearLayout(c).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, 0, 0, Ui.dp(c, 4))
+                addView(Ui.text(c, "コピー", Ui.TYPE_CAPTION, Ui.ACCENT_TEXT, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    minimumHeight = Ui.dp(c, 36)
+                    setPadding(Ui.dp(c, 12), Ui.dp(c, 4), Ui.dp(c, 12), Ui.dp(c, 4))
+                    background = Ui.card(c, Ui.RADIUS_PILL, Ui.ACCENT_BG)
+                    Motion.pressable(this, Ui.RADIUS_PILL)
+                    setOnClickListener { cb.onCopyText(label, textToCopy) }
+                })
+            }
+
         when (sheetTab) {
             1 -> {
-                // Queue (#13/#14): what plays next, finally visible —
-                // and editable in place (↑/↓ reorder, ✕ remove). The
-                // play history (#23) sits under it in the same segment:
-                // "what played before" is the queue's other half.
+                // Queue (#13/#14): show current & upcoming tracks first so
+                // 「最近聞いた」 is reachable without scrolling past played
+                // tracks; played tracks collapse into a toggleable block.
                 if (queueEntries.isEmpty()) {
                     col.addView(Ui.text(c, "キューはまだありません", Ui.TYPE_SUB, Ui.MUTED))
                 } else {
-                    queueEntries.forEachIndexed { i, e ->
-                        col.addView(queueRow(c, i, e, cb))
+                    val curIdx = queueEntries.indexOfFirst { it.isCurrent }
+                    val upcoming = if (curIdx > 0) queueEntries.subList(curIdx, queueEntries.size) else queueEntries
+                    val played = if (curIdx > 0) queueEntries.subList(0, curIdx) else emptyList()
+                    for (e in upcoming) {
+                        col.addView(queueRow(c, e, cb))
+                    }
+                    if (played.isNotEmpty()) {
+                        val playedBox = Ui.column(c).apply { visibility = View.GONE }
+                        for (e in played) {
+                            playedBox.addView(queueRow(c, e, cb))
+                        }
+                        val toggle = Ui.text(
+                            c, "再生済み（${played.size}曲）を表示 ▾", Ui.TYPE_CAPTION, Ui.MUTED, bold = true,
+                        ).apply {
+                            gravity = Gravity.CENTER_VERTICAL
+                            minimumHeight = Ui.dp(c, 40)
+                            setPadding(0, Ui.dp(c, 6), 0, Ui.dp(c, 4))
+                            Motion.pressable(this, Ui.RADIUS_TILE)
+                            setOnClickListener {
+                                val expanded = playedBox.visibility == View.VISIBLE
+                                playedBox.visibility = if (expanded) View.GONE else View.VISIBLE
+                                text = if (expanded) {
+                                    "再生済み（${played.size}曲）を表示 ▾"
+                                } else {
+                                    "再生済み（${played.size}曲）を隠す ▴"
+                                }
+                            }
+                        }
+                        col.addView(toggle)
+                        col.addView(playedBox)
                     }
                 }
                 if (historyEntries.isNotEmpty()) {
@@ -1117,7 +1270,10 @@ object Screens {
                         val texts = Ui.column(c).apply {
                             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                         }
-                        texts.addView(Ui.text(c, h.title, Ui.TYPE_BODY, Ui.TEXT, bold = true))
+                        texts.addView(Ui.text(c, h.title, Ui.TYPE_BODY, Ui.TEXT, bold = true).apply {
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        })
                         texts.addView(Ui.text(c, h.dateLabel, Ui.TYPE_CAPTION, Ui.MUTED))
                         row.addView(texts)
                         col.addView(row)
@@ -1125,23 +1281,22 @@ object Screens {
                 }
             }
             2 -> {
-                // Minimal audit R2: service/model used to appear twice in
-                // this one sheet (under the title AND in this tab). The
-                // line under the title is the canonical one (N6); this
-                // tab keeps only what is unique to it — the prompt and
-                // the date made.
+                if (song.prompt.isNotBlank()) {
+                    col.addView(copyActionRow("プロンプト", song.prompt))
+                }
                 val body = buildString {
                     append("プロンプト：").append(song.prompt.ifEmpty { "—" }).append("\n")
                     append("作った日：").append(Ui.formatDate(song.createdAtMs))
                 }
-                col.addView(Ui.text(c, body, 15f, Ui.TEXT))
+                col.addView(Ui.text(c, body, 15f, Ui.TEXT).apply {
+                    setTextIsSelectable(true)
+                })
             }
             else -> {
+                if (song.lyrics.isNotBlank()) {
+                    col.addView(copyActionRow("歌詞", song.lyrics))
+                }
                 if (lrcLines != null) {
-                    // Timed lyrics (#36): one view per line, the current
-                    // line in full text color + bold, the rest muted.
-                    // MainActivity re-renders the sheet when the current
-                    // line changes and scrolls it into view.
                     val box = Ui.column(c).apply { tag = "lyricsbox" }
                     lrcLines.forEachIndexed { i, line ->
                         box.addView(Ui.text(
@@ -1149,18 +1304,18 @@ object Screens {
                             if (i == lrcIndex) Ui.TEXT else Ui.MUTED,
                             bold = i == lrcIndex,
                         ).apply {
+                            setTextIsSelectable(true)
                             setPadding(0, Ui.dp(c, 3), 0, Ui.dp(c, 3))
                         })
                     }
                     col.addView(box)
                 } else {
-                    // Minimal audit W5/R11: the second half re-explained
-                    // the edit button sitting directly below. The state
-                    // alone remains.
                     col.addView(Ui.text(
                         c, song.lyrics.ifEmpty { "歌詞はまだ付いていません。" },
                         15f, Ui.TEXT,
-                    ))
+                    ).apply {
+                        setTextIsSelectable(true)
+                    })
                 }
             }
         }
@@ -1171,39 +1326,11 @@ object Screens {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, Ui.dp(c, 14), 0, 0)
         }
-        // v0.9.0 (#24): the dialog behind this button also edits the
-        // title now, so the label names all three.
         editRow.addView(Ui.secondaryButton(c, "曲名・歌詞・プロンプトを編集") { cb.onEditSongText(song) })
         col.addView(editRow)
 
-        // R2-01 の導線はここ（DR-10 で移設）：管理操作は再生フローの外、
-        // 編集ボタンと同じ並びに置く。Minimal audit W6: the destination
-        // （入れるへ戻す） is explained by the confirmation dialog, so the
-        // link itself shortens to the action alone.
-        col.addView(Ui.text(c, "バージョンを外す", 13f, Ui.ACCENT_TEXT).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
-            setPadding(0, Ui.dp(c, 4), 0, 0)
-            Motion.pressable(this, Ui.RADIUS_TILE)
-            setOnClickListener { cb.onUnbundleVersion(current) }
-        })
-
-        // The library's exit door (#25, v0.9.0): delete the whole song
-        // from the app. It sits with the other management actions, away
-        // from the play flow; the confirmation dialog carries the honest
-        // terms (rows and re-import go away, the real files stay on the
-        // device — see Library.deleteSong).
-        col.addView(Ui.text(c, "この曲を削除", 13f, Ui.ACCENT_TEXT).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
-            setPadding(0, Ui.dp(c, 4), 0, 0)
-            Motion.pressable(this, Ui.RADIUS_TILE)
-            setOnClickListener { cb.onDeleteSong(song) }
-        })
-
-        // Playback settings (#8): toggles that belong to no single song
-        // live at the very bottom of the sheet — the one place that is
-        // already "about playback", so no settings screen is added.
+        // Playback settings (#8): placed above destructive links so
+        // crossfade is easy to discover without scrolling past delete.
         col.addView(Ui.text(c, "再生の設定", Ui.TYPE_LABEL, Ui.TEXT, bold = true).apply {
             setPadding(0, Ui.dp(c, 18), 0, 0)
         })
@@ -1230,15 +1357,28 @@ object Screens {
         })
         col.addView(fadeRow)
 
-        // Minimal audit D2/N2: the ambient gradient background (v0.4.0)
-        // was pure decoration with no judgment sentence — it does not
-        // move into the sheet. The sheet is a plain BG surface.
+        // Destructive / management links sit cleanly at the bottom.
+        col.addView(Ui.text(c, "バージョンを外す", 13f, Ui.ACCENT_TEXT).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
+            setPadding(0, Ui.dp(c, 10), 0, 0)
+            Motion.pressable(this, Ui.RADIUS_TILE)
+            setOnClickListener { cb.onUnbundleVersion(current) }
+        })
+
+        col.addView(Ui.text(c, "この曲を削除", 13f, Ui.ACCENT_TEXT).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
+            setPadding(0, Ui.dp(c, 4), 0, 0)
+            Motion.pressable(this, Ui.RADIUS_TILE)
+            setOnClickListener { cb.onDeleteSong(song) }
+        })
+
         return Ui.scroll(c, col)
     }
 
-    /** One queue row (#13/#14): title block + ↑/↓/✕. The current item
-     *  is bold with a red marker; row buttons keep 44dp+ targets. */
-    private fun queueRow(c: Context, index: Int, e: QueueEntryView, cb: ScreenCallbacks): View {
+    /** One queue row (#13/#14): clickable title block to jump & play + ↑/↓/✕. */
+    private fun queueRow(c: Context, e: QueueEntryView, cb: ScreenCallbacks): View {
         val row = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1246,6 +1386,9 @@ object Screens {
         }
         val texts = Ui.column(c).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(Ui.dp(c, 4), Ui.dp(c, 6), Ui.dp(c, 4), Ui.dp(c, 6))
+            Motion.pressable(this, Ui.RADIUS_TILE)
+            setOnClickListener { cb.onQueueJump(e.queueIndex) }
         }
         val titleRow = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
         if (e.isCurrent) {
@@ -1254,10 +1397,17 @@ object Screens {
         titleRow.addView(Ui.text(
             c, e.title, Ui.TYPE_BODY,
             if (e.isCurrent) Ui.ACCENT_TEXT else Ui.TEXT, bold = true,
-        ))
+        ).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
         texts.addView(titleRow)
         if (e.sub.isNotEmpty()) {
-            texts.addView(Ui.text(c, e.sub, Ui.TYPE_CAPTION, Ui.MUTED))
+            texts.addView(Ui.text(c, e.sub, Ui.TYPE_CAPTION, Ui.MUTED).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
         }
         row.addView(texts)
         fun queueButton(label: String, onClick: () -> Unit): TextView =
@@ -1267,14 +1417,20 @@ object Screens {
                 Motion.pressable(this, -1)
                 setOnClickListener { onClick() }
             }
-        row.addView(queueButton("↑") { cb.onQueueMove(index, -1) })
-        row.addView(queueButton("↓") { cb.onQueueMove(index, +1) })
-        row.addView(queueButton("✕") { cb.onQueueRemove(index) })
+        row.addView(queueButton("↑") { cb.onQueueMove(e.queueIndex, -1) })
+        row.addView(queueButton("↓") { cb.onQueueMove(e.queueIndex, +1) })
+        row.addView(queueButton("✕") { cb.onQueueRemove(e.queueIndex) })
         return row
     }
 
     // ---------- 入れる ----------
-    fun inbox(c: Context, snap: LibrarySnapshot, cb: ScreenCallbacks): View {
+    fun inbox(
+        c: Context,
+        snap: LibrarySnapshot,
+        cb: ScreenCallbacks,
+        auditioningPendingId: String? = null,
+        isAuditionPlaying: Boolean = false,
+    ): View {
         Ui.applyTheme(c)
         val col = Ui.column(c).apply {
             setBackgroundColor(Ui.BG)
@@ -1283,8 +1439,6 @@ object Screens {
         }
         col.addView(Ui.text(c, "入れる", Ui.TYPE_DISPLAY, Ui.TEXT, bold = true))
         if (snap.pending.isEmpty()) {
-            // Minimal audit W7: the second line （迷子の曲はありません)
-            // only restated the first. One line is the whole message.
             col.addView(Ui.text(c, "全部棚に入ってます", Ui.TYPE_HEADLINE, Ui.TEXT, bold = true).apply {
                 setPadding(0, Ui.dp(c, 14), 0, 0)
             })
@@ -1292,14 +1446,21 @@ object Screens {
         }
         col.addView(Ui.text(c, "未確定 ${snap.pending.size}件", 15f, Ui.MUTED))
         for (item in snap.pending) {
-            col.addView(pendingCard(c, item, snap, cb), LinearLayout.LayoutParams(
+            val playingThis = isAuditionPlaying && auditioningPendingId == item.id
+            col.addView(pendingCard(c, item, snap, cb, playingThis), LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = Ui.dp(c, 14) })
         }
         return Ui.scroll(c, col)
     }
 
-    private fun pendingCard(c: Context, item: PendingItem, snap: LibrarySnapshot, cb: ScreenCallbacks): View {
+    private fun pendingCard(
+        c: Context,
+        item: PendingItem,
+        snap: LibrarySnapshot,
+        cb: ScreenCallbacks,
+        isAuditionPlaying: Boolean,
+    ): View {
         val card = Ui.column(c).apply {
             background = Ui.card(c, Ui.RADIUS_CARD, Ui.SURFACE)
             setPadding(Ui.dp(c, 18), Ui.dp(c, 16), Ui.dp(c, 18), Ui.dp(c, 16))
@@ -1311,15 +1472,41 @@ object Screens {
         head.addView(Ui.artwork(c, item.fileName, 44, Ui.RADIUS_TILE))
         val headTexts = Ui.column(c).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(Ui.dp(c, 12), 0, 0, 0)
+            setPadding(Ui.dp(c, 12), 0, Ui.dp(c, 8), 0)
         }
-        headTexts.addView(Ui.text(c, item.fileName, 16f, Ui.TEXT, bold = true))
+        val displayTitle = item.title.ifBlank { item.fileName }
+        headTexts.addView(Ui.text(c, displayTitle, 16f, Ui.TEXT, bold = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        val subParts = mutableListOf(
+            Ui.formatDate(item.dateMs),
+            Ui.formatDuration(item.durationMs),
+        )
+        if (item.title.isNotBlank()) subParts.add(item.fileName)
+        if (item.service.isNotBlank()) subParts.add(item.service)
         headTexts.addView(Ui.text(
             c,
-            "${Ui.formatDate(item.dateMs)} ・ ${Ui.formatDuration(item.durationMs)}",
+            subParts.filter { it.isNotEmpty() }.joinToString(" ・ "),
             12f, Ui.MUTED,
-        ))
+        ).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
         head.addView(headTexts)
+        // Tap-to-preview play/pause button so users can listen before deciding.
+        head.addView(ImageView(c).apply {
+            val fill = if (isAuditionPlaying) Ui.ACCENT else if (Ui.isDark()) 0xFF2C2C2E.toInt() else 0xFFE5E5EA.toInt()
+            val iconColor = if (isAuditionPlaying) Color.WHITE else Ui.TEXT
+            background = Ui.card(c, Ui.RADIUS_PILL, fill)
+            setImageDrawable(PlayPauseDrawable(iconColor, isAuditionPlaying))
+            contentDescription = if (isAuditionPlaying) "試聴を一時停止" else "試聴"
+            tag = "audition-${item.id}"
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 44), Ui.dp(c, 44))
+            setPadding(Ui.dp(c, 12), Ui.dp(c, 12), Ui.dp(c, 12), Ui.dp(c, 12))
+            Motion.pressable(this, Ui.RADIUS_PILL, onAccent = isAuditionPlaying)
+            setOnClickListener { cb.onAuditionPending(item) }
+        })
         card.addView(head)
         card.addView(Ui.text(c, "束ね先", 13f, Ui.MUTED, bold = true).apply {
             setPadding(0, Ui.dp(c, 12), 0, Ui.dp(c, 4))
@@ -1548,6 +1735,76 @@ class SkipDrawable(private val color: Int, private val forward: Boolean) : Drawa
             val barLeft = b.left + w * 0.06f
             canvas.drawRect(barLeft, top, barLeft + barW, bottom, paint)
         }
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(colorFilter: ColorFilter?) {}
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+/**
+ * Play / Pause vector icon matching [SkipDrawable]'s crisp geometric style,
+ * replacing inconsistent Unicode ▶ / ❚❚ glyphs across the mini player,
+ * expanded sheet, and inbox audition buttons.
+ */
+class PlayPauseDrawable(private val color: Int, private val playing: Boolean) : Drawable() {
+    override fun draw(canvas: Canvas) {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = this@PlayPauseDrawable.color
+            style = Paint.Style.FILL
+        }
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        if (playing) {
+            val top = b.top + h * 0.14f
+            val bottom = b.bottom - h * 0.14f
+            val barW = w * 0.24f
+            val r = barW * 0.25f
+            val left1 = b.left + w * 0.18f
+            val left2 = b.right - w * 0.18f - barW
+            canvas.drawRoundRect(RectF(left1, top, left1 + barW, bottom), r, r, paint)
+            canvas.drawRoundRect(RectF(left2, top, left2 + barW, bottom), r, r, paint)
+        } else {
+            val top = b.top + h * 0.12f
+            val bottom = b.bottom - h * 0.12f
+            val midY = (top + bottom) / 2f
+            val left = b.left + w * 0.20f
+            val right = b.right - w * 0.10f
+            val path = Path().apply {
+                moveTo(left, top)
+                lineTo(right, midY)
+                lineTo(left, bottom)
+                close()
+            }
+            canvas.drawPath(path, paint)
+        }
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(colorFilter: ColorFilter?) {}
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+/** Crisp magnifying glass icon for the shelf search bar. */
+class SearchDrawable(private val color: Int) : Drawable() {
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        val stroke = w * 0.11f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = this@SearchDrawable.color
+            style = Paint.Style.STROKE
+            strokeWidth = stroke
+            strokeCap = Paint.Cap.ROUND
+        }
+        val r = w * 0.30f
+        val cx = b.left + w * 0.42f
+        val cy = b.top + h * 0.42f
+        canvas.drawCircle(cx, cy, r, paint)
+        val offset = r * 0.72f
+        canvas.drawLine(cx + offset, cy + offset, b.right - w * 0.12f, b.bottom - h * 0.12f, paint)
     }
 
     override fun setAlpha(alpha: Int) {}

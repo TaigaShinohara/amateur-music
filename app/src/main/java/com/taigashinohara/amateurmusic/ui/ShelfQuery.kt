@@ -37,18 +37,16 @@ object ShelfQuery {
         query: String,
         sort: ShelfSort,
     ): List<SongWithVersions> {
+        val filtered = when (filter) {
+            ShelfFilter.RECENT -> snap.songs
+            ShelfFilter.STARRED -> snap.songs.filter { it.song.starred }
+            ShelfFilter.UNHEARD -> snap.songs.filter { !it.song.heard }
+        }
         val q = query.trim()
         val base = if (q.isNotEmpty()) {
-            // Search looks across every song (it replaces the chip's job
-            // while it is active — a search that silently stayed inside
-            // ★だけ would read as "not found" for most songs).
-            snap.songs.filter { matches(it.song, q) }
+            filtered.filter { matches(it.song, q) }
         } else {
-            when (filter) {
-                ShelfFilter.RECENT -> snap.songs
-                ShelfFilter.STARRED -> snap.songs.filter { it.song.starred }
-                ShelfFilter.UNHEARD -> snap.songs.filter { !it.song.heard }
-            }
+            filtered
         }
         return when (sort) {
             ShelfSort.NEWEST -> base.sortedByDescending { it.song.createdAtMs }
@@ -69,5 +67,36 @@ object ShelfQuery {
         if (q.isEmpty()) return true
         return listOf(song.title, song.lyrics, song.prompt, song.service, song.model)
             .any { it.contains(q, ignoreCase = true) }
+    }
+
+    /**
+     * Concise 1-line snippet showing where [query] matched when it hit
+     * prompt, lyrics, service, or model. Returns null if [query] is blank
+     * or matched only the song's title (or nothing).
+     */
+    fun matchSnippet(song: Song, query: String): String? {
+        val q = query.trim()
+        if (q.isEmpty()) return null
+        extractExcerpt(song.prompt, q)?.let { return "プロンプト: $it" }
+        extractExcerpt(song.lyrics, q)?.let { return "歌詞: $it" }
+        if (song.service.contains(q, ignoreCase = true)) {
+            return "サービス: ${song.service.trim()}"
+        }
+        if (song.model.contains(q, ignoreCase = true)) {
+            return "モデル: ${song.model.trim()}"
+        }
+        return null
+    }
+
+    private fun extractExcerpt(text: String, query: String): String? {
+        if (text.isBlank()) return null
+        val normalized = text.replace(Regex("""[\r\n]+"""), " ").trim()
+        val idx = normalized.indexOf(query, ignoreCase = true)
+        if (idx < 0) return null
+        val start = (idx - 14).coerceAtLeast(0)
+        val end = (idx + query.length + 24).coerceAtMost(normalized.length)
+        val prefix = if (start > 0) "…" else ""
+        val suffix = if (end < normalized.length) "…" else ""
+        return prefix + normalized.substring(start, end).trim() + suffix
     }
 }
