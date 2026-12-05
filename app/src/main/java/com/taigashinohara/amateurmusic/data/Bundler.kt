@@ -14,7 +14,7 @@ object Bundler {
     }
 
     private val versionToken = Regex(
-        """(?i)[ _\-(\[]*v(?:er)?\s*(\d+)[)\]]?|[ _\-]\((\d+)\)|[ _\-](\d+)$"""
+        """(?i)(?:[ _\-(\[]+|^)v(?:er)?\.?\s*(\d+)[)\]]?|[ _\-]+\((\d+)\)|[ _\-]+(\d+)$"""
     )
     private val meaningless = Regex(
         """(?i)^(audio|untitled|track|recording|record|voice|memo|song|music)?[ _\-]?\d*$"""
@@ -24,14 +24,23 @@ object Bundler {
     fun baseKey(rawName: String): String {
         var s = rawName.substringBeforeLast('.', rawName)
         s = versionToken.replace(s, "")
-        return s.trim().lowercase().replace(Regex("""\s+"""), " ")
+        return s.trim().trimEnd('_', '-', ' ').lowercase().replace(Regex("""\s+"""), " ")
+    }
+
+    /** Clean a human-readable title (e.g. from MediaStore TITLE) by stripping
+     *  version suffixes like `_v1`, `-v2`, ` v1`, `(1)` without clobbering
+     *  dots that belong to the title itself. */
+    fun cleanTitle(rawTitle: String): String {
+        val cleaned = versionToken.replace(rawTitle.trim(), "")
+            .trim()
+            .trimEnd('_', '-', ' ')
+        return cleaned.ifEmpty { rawTitle.trim() }
     }
 
     /** Human title from a file name: base key with its original casing kept. */
     fun displayTitle(rawName: String): String {
-        var s = rawName.substringBeforeLast('.', rawName)
-        s = versionToken.replace(s, "")
-        return s.trim().ifEmpty { rawName }
+        val withoutExt = rawName.substringBeforeLast('.', rawName)
+        return cleanTitle(withoutExt).ifEmpty { rawName }
     }
 
     /** Explicit version number written in the file name, if any (v2, (3), _2). */
@@ -78,7 +87,10 @@ object Bundler {
             return Decision.Uncertain
         }
         // 4) A real, new name -> a new song on the shelf.
-        val title = metaTitle ?: displayTitle(file.fileName)
+        // MediaStore TITLE often mirrors the filename without extension (e.g.
+        // "Midnight_Neon_v1"), so strip version suffixes from candidate titles too.
+        val cleanMeta = metaTitle?.let { cleanTitle(it) }?.takeIf { it.isNotEmpty() }
+        val title = cleanMeta ?: displayTitle(file.fileName)
         return Decision.NewSong(title, key, nextLabel(emptyList(), file.fileName))
     }
 }

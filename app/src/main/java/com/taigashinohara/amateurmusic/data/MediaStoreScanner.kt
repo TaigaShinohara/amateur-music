@@ -6,15 +6,37 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 
-/** Finds audio files in Downloads through MediaStore (SPEC_v1 取り込み). */
+/** Finds audio files in Downloads and voice-recording folders through MediaStore (SPEC_v1 取り込み). */
 object MediaStoreScanner {
 
-    val audioCollection: Uri =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    val audioCollection: Uri
+        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         } else {
             MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         }
+
+    private val folderKeywords = listOf(
+        "Download",
+        "Recordings",
+        "SoundRecorder",
+        "Voice Recorder",
+    )
+
+    internal fun buildSelection(sdkInt: Int = Build.VERSION.SDK_INT): Pair<String, Array<String>> {
+        return if (sdkInt >= Build.VERSION_CODES.Q) {
+            val col = MediaStore.Audio.Media.RELATIVE_PATH
+            val clause = folderKeywords.joinToString(" OR ") { "$col LIKE ?" }
+            val args = folderKeywords.map { "%$it%" }.toTypedArray()
+            clause to args
+        } else {
+            @Suppress("DEPRECATION")
+            val col = MediaStore.Audio.Media.DATA
+            val clause = folderKeywords.joinToString(" OR ") { "$col LIKE ?" }
+            val args = folderKeywords.map { "%/$it/%" }.toTypedArray()
+            clause to args
+        }
+    }
 
     fun scanDownloads(context: Context): List<ScannedFile> {
         val projection = arrayOf(
@@ -25,15 +47,7 @@ object MediaStoreScanner {
             MediaStore.Audio.Media.DATE_ADDED,
             MediaStore.Audio.Media.RELATIVE_PATH,
         )
-        val selection: String
-        val args: Array<String>
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            selection = "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
-            args = arrayOf("%Download%")
-        } else {
-            selection = "${MediaStore.Audio.Media.DATA} LIKE ?"
-            args = arrayOf("%/Download/%")
-        }
+        val (selection, args) = buildSelection(Build.VERSION.SDK_INT)
         val out = mutableListOf<ScannedFile>()
         try {
             context.contentResolver.query(audioCollection, projection, selection, args, null)

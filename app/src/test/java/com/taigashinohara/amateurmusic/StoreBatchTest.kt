@@ -1,6 +1,7 @@
 package com.taigashinohara.amateurmusic
 
 import com.taigashinohara.amateurmusic.data.JsonLibraryDao
+import com.taigashinohara.amateurmusic.data.PendingEntity
 import com.taigashinohara.amateurmusic.data.SongEntity
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -68,6 +69,32 @@ class StoreBatchTest {
         }
         assertTrue("outer exit writes", file.exists())
         assertEquals(2, JsonLibraryDao(file).songCount())
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun clearIgnoredUrisAndPendingMetadataPersistAcrossReload() {
+        val dir = java.nio.file.Files.createTempDirectory("store-recovery").toFile()
+        val file = File(dir, "library.json")
+        val dao = JsonLibraryDao(file)
+        dao.addIgnoredUri("uri://deleted-1")
+        dao.addIgnoredUri("uri://deleted-2")
+        dao.upsertPending(
+            PendingEntity(
+                id = "pen-1", uri = "uri://p1", fileName = "take.mp3",
+                durationMs = 10_000, dateMs = 1_000, suggestedSongId = null,
+                lyrics = "歌詞", prompt = "プロンプト",
+                title = "曲名", service = "Suno", model = "v4",
+            )
+        )
+        assertEquals(2, JsonLibraryDao(file).ignoredUris().size)
+        val reloadedPending = JsonLibraryDao(file).pending().single()
+        assertEquals("曲名", reloadedPending.title)
+        assertEquals("Suno", reloadedPending.service)
+        assertEquals("v4", reloadedPending.model)
+
+        assertEquals(2, dao.clearIgnoredUris())
+        assertTrue(JsonLibraryDao(file).ignoredUris().isEmpty())
         dir.deleteRecursively()
     }
 }

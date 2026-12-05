@@ -116,4 +116,22 @@ class PlaybackGateTest {
             gate.onConnected(),
         )
     }
+
+    @Test
+    fun requestPlayPreservesPlayWhenReadyFlag() {
+        val readyGate = PlaybackGate()
+        readyGate.ensureConnected()
+        readyGate.onConnected()
+        assertEquals(
+            listOf(PlaybackGate.Action.Execute("song-1", playWhenReady = false)),
+            readyGate.requestPlay("song-1", playWhenReady = false),
+        )
+
+        val queuedGate = PlaybackGate()
+        queuedGate.requestPlay("song-2", playWhenReady = false)
+        assertEquals(
+            listOf(PlaybackGate.Action.Execute("song-2", playWhenReady = false)),
+            queuedGate.onConnected(),
+        )
+    }
 }

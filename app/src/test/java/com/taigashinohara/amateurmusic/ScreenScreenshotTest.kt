@@ -138,20 +138,17 @@ class ScreenScreenshotTest {
         // Minimal audit I14/R6: the subtitle that restated the app name
         // under the title is gone.
         assertTrue("no restating subtitle (I14)", texts.none { it == "自分の生成曲の棚" })
-        assertTrue("resume card", texts.any { it == "続きから" || it == "続き" })
+        // Resume card does not duplicate the mini player when both show the same song.
+        assertTrue("no duplicate resume card with mini player", texts.none { it == "続きから" || it == "続き" })
         assertTrue("sample song listed", texts.any { it.contains("雨の日のテーマ") })
+        assertTrue("all filter chip", texts.any { it == "すべて" })
         assertTrue("filter chips", texts.any { it == "★だけ" })
         assertTrue("settings gear (R2-02)", texts.any { it == "⚙" })
-        // DR-04: the resume song shows in the resume card and the mini
-        // player only — it is no longer repeated as the first list row.
-        assertTrue(
-            "resume song not repeated in list (DR-04)",
-            texts.count { it == "雨の日のテーマ（サンプル）" } == 2,
-        )
-        assertTrue("section heading without chip duplication (DR-04)", texts.any { it == "新着" })
-        // Minimal audit O3/R7: the resume card's inner ▶ button is gone —
-        // the only ▶ text left on the shelf is the mini player's.
-        assertTrue("no duplicate play glyph in resume card (O3)", texts.count { it == "▶" } == 1)
+        assertTrue("section heading matches sort", texts.any { it == "新しい順" })
+        assertTrue("item count shown", texts.any { it.endsWith("曲") })
+        // Play/pause uses crisp vector PlayPauseDrawable instead of Unicode ▶.
+        assertTrue("no Unicode play glyph on shelf", texts.none { it == "▶" })
+        assertTrue("mini player vector play button", root.findViewWithTag<View>("miniplaybtn") != null)
         val mini = activity.window.decorView.findViewWithTag<View>("miniplayer")
         assertTrue("mini player visible on shelf (v0.4.0)", mini != null && mini.visibility == View.VISIBLE)
         shot(activity, "shelf")
@@ -202,7 +199,7 @@ class ScreenScreenshotTest {
         var texts = allTexts(activity.window.decorView)
         assertTrue("song title", texts.any { it.contains("雨の日のテーマ") })
         assertTrue("lyrics tab", texts.any { it == "歌詞" })
-        assertTrue("prompt tab", texts.any { it == "プロンプト・生成情報" })
+        assertTrue("prompt tab", texts.any { it == "生成情報" })
         assertTrue("sleep timer", texts.any { it.contains("スリープタイマー") })
         assertTrue("song text edit (R2-03, +title #24)", texts.any { it == "曲名・歌詞・プロンプトを編集" })
         // v0.9.0 baseline additions, all inside the existing sheet:
@@ -253,7 +250,7 @@ class ScreenScreenshotTest {
         shot(activity, "sheet")
         // Minimal audit R2: the prompt tab no longer repeats service /
         // model — the line under the title is the one canonical place.
-        val promptSeg = findText(activity.window.decorView, "プロンプト・生成情報")
+        val promptSeg = findText(activity.window.decorView, "生成情報")
         assertTrue("prompt segment exists", promptSeg != null)
         promptSeg!!.performClick()
         shadowOf(Looper.getMainLooper()).idle()
@@ -279,7 +276,7 @@ class ScreenScreenshotTest {
         grabber!!.performClick()
         shadowOf(Looper.getMainLooper()).idle()
         texts = allTexts(activity.window.decorView)
-        assertTrue("sheet closed", texts.none { it == "プロンプト・生成情報" })
+        assertTrue("sheet closed", texts.none { it == "生成情報" })
         val miniAfter = activity.window.decorView.findViewWithTag<View>("miniplayer")
         assertTrue(
             "mini player back after close",
@@ -300,7 +297,7 @@ class ScreenScreenshotTest {
         // silently played nothing).
         var texts = allTexts(activity.window.decorView)
         assertTrue("still on shelf after tap", texts.any { it == "アマチュアミュージック" })
-        assertTrue("player sheet not shown", texts.none { it == "プロンプト・生成情報" })
+        assertTrue("player sheet not shown", texts.none { it == "生成情報" })
         val mini = activity.window.decorView.findViewWithTag<View>("miniplayer")
         assertTrue("mini player visible after tap", mini != null && mini.visibility == View.VISIBLE)
         assertTrue(
@@ -311,7 +308,7 @@ class ScreenScreenshotTest {
         mini.performClick()
         shadowOf(Looper.getMainLooper()).idle()
         texts = allTexts(activity.window.decorView)
-        assertTrue("player sheet opened from mini player", texts.any { it == "プロンプト・生成情報" })
+        assertTrue("player sheet opened from mini player", texts.any { it == "生成情報" })
         assertTrue("sheet shows the tapped song", texts.any { it == "駅前モーニング（サンプル）" })
         val miniAfter = activity.window.decorView.findViewWithTag<View>("miniplayer")
         assertTrue(
@@ -386,9 +383,12 @@ class ScreenScreenshotTest {
             override fun onSheetTab(index: Int) {}
             override fun onQueueMove(index: Int, delta: Int) {}
             override fun onQueueRemove(index: Int) {}
+            override fun onQueueJump(index: Int) {}
             override fun onDeleteSong(song: Song) {}
             override fun onDiscardPending(item: PendingItem) {}
             override fun onCrossfadeToggle() {}
+            override fun onCopyText(label: String, text: String) {}
+            override fun onAuditionPending(item: PendingItem) {}
         }
         val shown = Screens.shelf(
             ctx, snap, ShelfFilter.RECENT,

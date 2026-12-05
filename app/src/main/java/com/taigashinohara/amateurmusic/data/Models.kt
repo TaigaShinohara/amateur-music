@@ -35,6 +35,9 @@ data class PendingItem(
     val suggestedSongId: String? = null,
     val lyrics: String = "",
     val prompt: String = "",
+    val title: String = "",
+    val service: String = "",
+    val model: String = "",
 )
 
 /** Where playback last stopped; the 棚 "続き" card is built from this alone. */

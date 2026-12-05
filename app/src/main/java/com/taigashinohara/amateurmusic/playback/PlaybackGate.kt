@@ -28,8 +28,11 @@ class PlaybackGate {
         /** Start (or restart) the async controller connection. */
         object Connect : Action
 
-        /** Controller is ready: play this song now. */
-        data class Execute(val songId: String) : Action
+        /** Controller is ready: load/play this song now with [playWhenReady]. */
+        data class Execute(
+            val songId: String,
+            val playWhenReady: Boolean = true,
+        ) : Action
 
         /** The connection could not be established: tell the user. */
         object ShowConnectError : Action
@@ -43,6 +46,7 @@ class PlaybackGate {
     /** A play request waiting for the controller, if any. */
     var pendingSongId: String? = null
         private set
+    private var pendingPlayWhenReady: Boolean = true
 
     private var attempts: Int = 0
 
@@ -54,13 +58,14 @@ class PlaybackGate {
         return listOf(Action.Connect)
     }
 
-    fun requestPlay(songId: String): List<Action> {
+    fun requestPlay(songId: String, playWhenReady: Boolean = true): List<Action> {
         if (controllerReady) {
             pendingSongId = null
-            return listOf(Action.Execute(songId))
+            return listOf(Action.Execute(songId, playWhenReady))
         }
         // A newer tap replaces an older queued request.
         pendingSongId = songId
+        pendingPlayWhenReady = playWhenReady
         if (connecting) return emptyList()
         attempts = 1
         connecting = true
@@ -72,8 +77,10 @@ class PlaybackGate {
         connecting = false
         attempts = 0
         val pending = pendingSongId ?: return emptyList()
+        val playNow = pendingPlayWhenReady
         pendingSongId = null
-        return listOf(Action.Execute(pending))
+        pendingPlayWhenReady = true
+        return listOf(Action.Execute(pending, playNow))
     }
 
     fun onConnectFailed(): List<Action> = connectionLost()

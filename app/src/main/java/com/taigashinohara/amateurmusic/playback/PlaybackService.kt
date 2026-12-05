@@ -2,6 +2,7 @@ package com.taigashinohara.amateurmusic.playback
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.AudioAttributes
@@ -70,11 +71,26 @@ class PlaybackService : MediaLibraryService() {
         fadeHandler.removeCallbacks(crossfadePoll)
     }
 
+    private val crossfadePrefListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key != "crossfade") return@OnSharedPreferenceChangeListener
+            fadeHandler.post {
+                val p = player ?: return@post
+                if (crossfadeEnabled()) {
+                    if (p.isPlaying) startCrossfadePoll()
+                } else {
+                    stopCrossfadePoll()
+                    cancelFade()
+                    p.volume = 1f
+                }
+            }
+        }
+
     private val fadeListener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             fadeOutStartedForIndex = -1
             val p = player ?: return
-            if (crossfadeEnabled() && p.mediaItemCount > 0) {
+            if (crossfadeEnabled() && p.mediaItemCount > 0 && p.isPlaying) {
                 startFade(0f, 1f, CROSSFADE_MS)
             }
         }
@@ -258,6 +274,8 @@ class PlaybackService : MediaLibraryService() {
             .build()
         player = p
         p.addListener(fadeListener)
+        getSharedPreferences("amateur", Context.MODE_PRIVATE)
+            .registerOnSharedPreferenceChangeListener(crossfadePrefListener)
         session = MediaLibrarySession.Builder(this, p, libraryCallback).build()
         // OP-12: no poll at startup — it starts with the first play
         // (and only while crossfade is on); see fadeListener.
@@ -275,6 +293,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        getSharedPreferences("amateur", Context.MODE_PRIVATE)
+            .unregisterOnSharedPreferenceChangeListener(crossfadePrefListener)
         fadeHandler.removeCallbacksAndMessages(null)
         session?.run {
             player.release()
