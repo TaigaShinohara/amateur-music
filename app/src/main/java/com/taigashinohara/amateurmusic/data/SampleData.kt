@@ -19,6 +19,7 @@ object SampleData {
      *  can retire exactly them (and nothing the user made) later. */
     const val SAMPLE_SONG_PREFIX = "song-sample-"
     const val SAMPLE_PENDING_PREFIX = "pen-sample-"
+    const val SAMPLE_VERSION_PREFIX = "ver-sample-"
 
     fun seedIfEmpty(context: Context, library: Library) {
         if (!library.isEmpty()) return

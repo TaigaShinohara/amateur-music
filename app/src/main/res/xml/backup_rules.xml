@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older (API 30-) full-backup rules: the library files
+     only; see data_extraction_rules.xml. Using <include> makes everything
+     else (artwork/, samples/, imported/, shared prefs) excluded. -->
+<full-backup-content>
+    <include domain="file" path="amateur-library.json" />
+    <include domain="file" path="amateur-library-state.json" />
+</full-backup-content>

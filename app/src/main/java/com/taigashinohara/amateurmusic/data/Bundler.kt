@@ -63,6 +63,30 @@ object Bundler {
         return "v$n"
     }
 
+    /** MediaStore reports a missing artist as "<unknown>"; blank and that
+     *  placeholder both mean "no artist". */
+    fun normalizeArtist(raw: String?): String? {
+        val t = raw?.trim().orEmpty()
+        if (t.isEmpty() || t.equals("<unknown>", ignoreCase = true)) return null
+        return t.lowercase()
+    }
+
+    /**
+     * True when [file] names an artist and the song's existing versions
+     * name only other artists. Commercial music in the Music folder often
+     * shares titles across artists ("Intro", "Home"); an exact title match
+     * alone must not glue two artists' tracks into one song. A song whose
+     * versions carry no artist at all (self-made files, versions imported
+     * before artists were recorded) gives nothing to contradict, so the
+     * existing title/name rules still apply there.
+     */
+    fun artistConflicts(file: ScannedFile, versions: List<SongVersion>): Boolean {
+        val fileArtist = normalizeArtist(file.artist) ?: return false
+        val known = versions.mapNotNull { normalizeArtist(it.artist) }
+        if (known.isEmpty()) return false
+        return fileArtist !in known
+    }
+
     fun decide(file: ScannedFile, library: List<SongWithVersions>): Decision {
         val key = baseKey(file.fileName)
         // 1) Metadata title matches an existing song exactly.
@@ -72,6 +96,8 @@ object Bundler {
                 it.song.title.equals(metaTitle, ignoreCase = true) || it.song.baseKey == baseKey(metaTitle)
             }
             if (byMeta != null) {
+                // Same title, different artist: do not guess — 入れる.
+                if (artistConflicts(file, byMeta.versions)) return Decision.Uncertain
                 return Decision.ToSong(byMeta.song.id, nextLabel(byMeta.versions, file.fileName))
             }
         }
@@ -79,6 +105,7 @@ object Bundler {
         if (key.isNotEmpty()) {
             val byName = library.firstOrNull { it.song.baseKey == key }
             if (byName != null) {
+                if (artistConflicts(file, byName.versions)) return Decision.Uncertain
                 return Decision.ToSong(byName.song.id, nextLabel(byName.versions, file.fileName))
             }
         }

@@ -3,6 +3,8 @@ package com.taigashinohara.amateurmusic.ui
 import com.taigashinohara.amateurmusic.data.LibrarySnapshot
 import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongWithVersions
+import java.text.Collator
+import java.util.Locale
 
 /** Shelf ordering (baseline check #20, v0.9.0). Until v0.8.0 the shelf
  *  was fixed to newest-first; the date axis stays the default because
@@ -51,12 +53,25 @@ object ShelfQuery {
         return when (sort) {
             ShelfSort.NEWEST -> base.sortedByDescending { it.song.createdAtMs }
             ShelfSort.OLDEST -> base.sortedBy { it.song.createdAtMs }
-            ShelfSort.TITLE -> base.sortedBy { it.song.title }
+            ShelfSort.TITLE -> {
+                val order = titleCollator()
+                base.sortedWith { a, b -> order.compare(a.song.title, b.song.title) }
+            }
             ShelfSort.DURATION -> base.sortedByDescending {
                 it.versions.maxOfOrNull { v -> v.durationMs } ?: 0L
             }
         }
     }
+
+    /**
+     * Title order for Japanese: plain String ordering sorts by UTF-16 code
+     * unit, which puts all katakana after all hiragana, kanji by code
+     * point and ASCII before everything. The Japanese collator orders
+     * kana by reading (あ=ア) and ignores case/width differences at the
+     * primary level, which is what a person scanning a list expects.
+     */
+    internal fun titleCollator(): Collator =
+        Collator.getInstance(Locale.JAPANESE).apply { strength = Collator.TERTIARY }
 
     /** Search hits: title, lyrics, prompt, service or model contains the
      *  query (case-insensitive). Lyrics/prompt are searched too — the

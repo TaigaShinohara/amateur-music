@@ -126,8 +126,14 @@ class ShelfQueryTest {
             listOf("s2", "s3", "s1"),
             ids(ShelfQuery.visible(snap, ShelfFilter.RECENT, "", ShelfSort.OLDEST)),
         )
+        // Title order is the Japanese collator's (kana by reading, kanji in
+        // the platform's JIS / CLDR order), not code-point order. The kana
+        // rules are pinned in ScanAndQueueConsistencyTest; here the sort
+        // must agree with the collator itself.
+        val collator = ShelfQuery.titleCollator()
         assertEquals(
-            listOf("s3", "s1", "s2"), // 海(6D77) < 雨(96E8) < 駅(99C5) in code-point order
+            snap.songs.sortedWith { a, b -> collator.compare(a.song.title, b.song.title) }
+                .map { it.song.id },
             ids(ShelfQuery.visible(snap, ShelfFilter.RECENT, "", ShelfSort.TITLE)),
         )
         assertEquals(

@@ -9,9 +9,18 @@ import org.json.JSONObject
  * Storage note: SPEC_v1 names Room for the on-device store. Room 2.6.1's
  * annotation processor cannot read Kotlin 2.4 metadata in this build
  * environment (kotlinx-metadata max 2.0.0), so the same LibraryDao contract
- * is implemented here directly: all data stays on the device, in one JSON
- * file under filesDir, written through on every mutation. No network, no
- * external storage.
+ * is implemented here directly: all data stays on the device, under
+ * filesDir. No network, no external storage.
+ *
+ * Two files, split by how often they change:
+ *  - amateur-library.json        songs / versions / pending / ignored list
+ *                                (lyrics and prompts make it large; it is
+ *                                rewritten only on structural changes)
+ *  - amateur-library-state.json  resume point + play history (rewritten
+ *                                every few seconds while playing; small)
+ * Writes are tmp -> fsync -> rename. The library file keeps a `.bak` of
+ * its previous content; an unreadable file is moved aside to
+ * `.corrupt-<timestamp>` (never overwritten) and the backup is tried.
  */
 
 data class SongEntity(
@@ -35,6 +44,7 @@ data class VersionEntity(
     val fileName: String,
     val durationMs: Long,
     val format: String,
+    val artist: String = "",
 )
 
 data class PendingEntity(
@@ -49,6 +59,7 @@ data class PendingEntity(
     val title: String = "",
     val service: String = "",
     val model: String = "",
+    val artist: String = "",
 )
 
 data class ResumeEntity(
@@ -96,12 +107,24 @@ interface LibraryDao {
     fun addIgnoredUri(uri: String)
     fun clearIgnoredUris(): Int
 
+    /** The song that owns [versionId], without copying the version list
+     *  (called from the playback hot path). */
+    fun songIdOfVersion(versionId: String): String?
+
+    /** Whole library (including resume and history) as one JSON text:
+     *  the format of the in-app 書き出し file. */
+    fun exportJson(): String
+
+    /** Replaces the whole library with [json] (an [exportJson] text).
+     *  Returns false, changing nothing, when [json] is not a library. */
+    fun importJson(json: String): Boolean
+
     /**
-     * Runs [block] as one write batch (OP-10): a multi-row operation
-     * (an import of N files, a delete with its ignore-list entries)
-     * persists ONCE at the end instead of rewriting the whole JSON
-     * file per row. The in-memory state is identical either way; only
-     * the disk writes coalesce. Default: no batching.
+     * Runs [block] as one write batch: a multi-row operation (an import
+     * of N files, a delete with its ignore-list entries) persists ONCE at
+     * the end instead of rewriting the JSON file per row. The in-memory
+     * state is identical either way; only the disk writes coalesce.
+     * Default: no batching.
      */
     fun <T> batched(block: () -> T): T = block()
 
@@ -110,8 +133,23 @@ interface LibraryDao {
     }
 }
 
+/** How the store came up; exposed so callers and tests can tell. */
+enum class LoadOutcome {
+    /** No file yet: a fresh install. */
+    FRESH,
+    LOADED,
+    /** The main file was unreadable; the `.bak` copy was restored. */
+    RECOVERED_FROM_BACKUP,
+    /** Unreadable and no usable backup: started empty, the bad file is
+     *  kept as `.corrupt-<timestamp>`. */
+    STARTED_EMPTY_AFTER_CORRUPTION,
+}
+
 /** Write-through JSON store. [file] == null keeps everything in memory. */
 class JsonLibraryDao(private val file: File?) : LibraryDao {
+
+    private val stateFile: File? =
+        file?.let { File(it.parentFile, it.nameWithoutExtension + "-state.json") }
 
     private val songs = mutableListOf<SongEntity>()
     private val versions = mutableListOf<VersionEntity>()
@@ -120,8 +158,20 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
     private val history = mutableListOf<HistoryEntity>()
     private val ignored = mutableSetOf<String>()
 
-    /** OP-10: while > 0, persist() is deferred; the outermost batch
-     *  exit performs the one write. */
+    var loadOutcome: LoadOutcome = LoadOutcome.FRESH
+        private set
+
+    /** The moved-aside unreadable file, when there was one. */
+    var quarantinedFile: File? = null
+        private set
+
+    /** Which of the two files still has unsaved changes. A failed write
+     *  leaves its flag set, so the next mutation retries it. */
+    private var dirtyMain = false
+    private var dirtyState = false
+
+    /** While > 0, writes are deferred; the outermost batch exit does the
+     *  one write. */
     private var batchDepth = 0
 
     @Synchronized
@@ -131,18 +181,85 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
             return block()
         } finally {
             batchDepth--
-            if (batchDepth == 0) persist()
+            if (batchDepth == 0) flush()
         }
     }
 
     init {
-        if (file != null && file.exists()) {
-            try {
-                load(JSONObject(file.readText()))
-            } catch (_: Exception) {
-                // A corrupt store must never crash the app; start clean.
+        if (file != null) loadFromDisk(file)
+    }
+
+    private class Parsed {
+        val songs = mutableListOf<SongEntity>()
+        val versions = mutableListOf<VersionEntity>()
+        val pending = mutableListOf<PendingEntity>()
+        var resume: ResumeEntity? = null
+        val history = mutableListOf<HistoryEntity>()
+        val ignored = mutableSetOf<String>()
+        var hasState = false
+    }
+
+    private fun adopt(p: Parsed) {
+        songs.clear(); songs += p.songs
+        versions.clear(); versions += p.versions
+        pending.clear(); pending += p.pending
+        ignored.clear(); ignored += p.ignored
+        resume = p.resume
+        history.clear(); history += p.history
+    }
+
+    private fun readParsed(f: File): Parsed? = try {
+        val text = f.readText()
+        if (text.isBlank()) null else parse(JSONObject(text))
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun loadFromDisk(f: File) {
+        val bak = AtomicFiles.backupOf(f)
+        var main: Parsed? = null
+        if (f.exists()) {
+            main = readParsed(f)
+            if (main != null) {
+                loadOutcome = LoadOutcome.LOADED
+            } else {
+                // Never let a later write replace the unreadable file:
+                // move it aside first, then try the last good copy.
+                quarantinedFile = AtomicFiles.quarantine(f, System.currentTimeMillis())
+                main = bak.takeIf { it.exists() }?.let { readParsed(it) }
+                if (main != null) {
+                    loadOutcome = LoadOutcome.RECOVERED_FROM_BACKUP
+                    dirtyMain = true
+                } else {
+                    loadOutcome = LoadOutcome.STARTED_EMPTY_AFTER_CORRUPTION
+                }
+            }
+        } else if (bak.exists()) {
+            main = readParsed(bak)
+            if (main != null) {
+                loadOutcome = LoadOutcome.RECOVERED_FROM_BACKUP
+                dirtyMain = true
             }
         }
+        if (main != null) adopt(main)
+
+        // Resume + history live in their own file. A store written before
+        // the split carried them inside the main file: migrate once.
+        val sf = stateFile
+        if (sf != null && sf.exists()) {
+            try {
+                val st = parse(JSONObject(sf.readText()))
+                resume = st.resume
+                history.clear(); history += st.history
+            } catch (_: Exception) {
+                AtomicFiles.quarantine(sf, System.currentTimeMillis())
+                dirtyState = true
+            }
+        } else if (main != null && (main.resume != null || main.history.isNotEmpty())) {
+            dirtyState = true
+            dirtyMain = true
+        }
+        flush()
     }
 
     @Synchronized
@@ -161,27 +278,28 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
     override fun upsertSong(song: SongEntity) {
         songs.removeAll { it.id == song.id }
         songs += song
-        persist()
+        touchMain()
     }
 
     @Synchronized
     override fun upsertVersion(version: VersionEntity) {
         versions.removeAll { it.id == version.id }
         versions += version
-        persist()
+        touchMain()
     }
 
     @Synchronized
     override fun upsertPending(item: PendingEntity) {
         pending.removeAll { it.id == item.id }
         pending += item
-        persist()
+        touchMain()
     }
 
     @Synchronized
     override fun upsertResume(resume: ResumeEntity) {
+        if (this.resume == resume) return
         this.resume = resume
-        persist()
+        touchState()
     }
 
     @Synchronized
@@ -193,25 +311,26 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
     @Synchronized
     override fun deletePending(id: String) {
         pending.removeAll { it.id == id }
-        persist()
+        touchMain()
     }
 
     @Synchronized
     override fun deleteVersion(id: String) {
         versions.removeAll { it.id == id }
-        persist()
+        touchMain()
     }
 
     @Synchronized
     override fun deleteSong(id: String) {
         songs.removeAll { it.id == id }
-        persist()
+        touchMain()
     }
 
     @Synchronized
     override fun clearResume() {
+        if (resume == null) return
         resume = null
-        persist()
+        touchState()
     }
 
     @Synchronized
@@ -231,12 +350,12 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
         while (history.size > LibraryDao.HISTORY_CAP) {
             history.removeAt(history.lastIndex)
         }
-        persist()
+        touchState()
     }
 
     @Synchronized
     override fun clearHistoryForSong(songId: String) {
-        if (history.removeAll { it.songId == songId }) persist()
+        if (history.removeAll { it.songId == songId }) touchState()
     }
 
     @Synchronized
@@ -244,7 +363,7 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
 
     @Synchronized
     override fun addIgnoredUri(uri: String) {
-        if (ignored.add(uri)) persist()
+        if (ignored.add(uri)) touchMain()
     }
 
     @Synchronized
@@ -252,26 +371,102 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
         val count = ignored.size
         if (count > 0) {
             ignored.clear()
-            persist()
+            touchMain()
         }
         return count
     }
 
-    private fun persist() {
-        if (batchDepth > 0) return // the batch's exit writes once (OP-10)
-        val f = file ?: return
-        try {
-            f.parentFile?.mkdirs()
-            val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(toJson().toString())
-            tmp.renameTo(f)
+    @Synchronized
+    override fun songIdOfVersion(versionId: String): String? =
+        versions.firstOrNull { it.id == versionId }?.songId
+
+    @Synchronized
+    override fun exportJson(): String = toJson(includeState = true).toString(2)
+
+    @Synchronized
+    override fun importJson(json: String): Boolean {
+        val parsed = try {
+            val root = JSONObject(json)
+            // A library export always carries these two arrays; refusing
+            // anything else keeps a wrong file from emptying the shelf.
+            if (root.optJSONArray("songs") == null || root.optJSONArray("versions") == null) {
+                return false
+            }
+            parse(root)
         } catch (_: Exception) {
-            // Keep the in-memory state; the next mutation retries the write.
+            return false
         }
+        // Keep what was there: an import is destructive.
+        file?.takeIf { it.exists() }?.let { f ->
+            try {
+                f.copyTo(File(f.parentFile, f.name + ".pre-import"), overwrite = true)
+            } catch (_: Exception) {
+            }
+        }
+        adopt(parsed)
+        dirtyMain = true
+        dirtyState = true
+        flush()
+        return true
     }
 
-    private fun toJson(): JSONObject {
+    private fun touchMain() {
+        dirtyMain = true
+        flush()
+    }
+
+    private fun touchState() {
+        dirtyState = true
+        flush()
+    }
+
+    private fun flush() {
+        if (batchDepth > 0) return
+        val f = file
+        if (f == null) {
+            dirtyMain = false
+            dirtyState = false
+            return
+        }
+        if (dirtyMain && AtomicFiles.write(f, toJson(includeState = false).toString(), keepBackup = true)) {
+            dirtyMain = false
+        }
+        val sf = stateFile
+        if (dirtyState && sf != null &&
+            AtomicFiles.write(sf, stateJson().toString(), keepBackup = false)
+        ) {
+            dirtyState = false
+        }
+        // A failed write keeps its dirty flag: the in-memory state stays
+        // authoritative and the next mutation retries.
+    }
+
+    private fun stateJson(): JSONObject {
         val root = JSONObject()
+        putState(root)
+        return root
+    }
+
+    private fun putState(root: JSONObject) {
+        resume?.let {
+            root.put("resume", JSONObject()
+                .put("songId", it.songId).put("versionId", it.versionId)
+                .put("positionMs", it.positionMs))
+        }
+        root.put("history", JSONArray().apply {
+            history.forEach {
+                put(JSONObject()
+                    .put("songId", it.songId).put("versionId", it.versionId)
+                    .put("playedAtMs", it.playedAtMs))
+            }
+        })
+    }
+
+    private fun toJson(includeState: Boolean): JSONObject {
+        val root = JSONObject()
+        if (includeState) {
+            root.put("format", "amateur-library").put("formatVersion", 2)
+        }
         root.put("songs", JSONArray().apply {
             songs.forEach {
                 put(JSONObject()
@@ -286,7 +481,8 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
                 put(JSONObject()
                     .put("id", it.id).put("songId", it.songId).put("label", it.label)
                     .put("uri", it.uri).put("fileName", it.fileName)
-                    .put("durationMs", it.durationMs).put("format", it.format))
+                    .put("durationMs", it.durationMs).put("format", it.format)
+                    .put("artist", it.artist))
             }
         })
         root.put("pending", JSONArray().apply {
@@ -296,32 +492,23 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
                     .put("durationMs", it.durationMs).put("dateMs", it.dateMs)
                     .put("suggestedSongId", it.suggestedSongId ?: JSONObject.NULL)
                     .put("lyrics", it.lyrics).put("prompt", it.prompt)
-                    .put("title", it.title).put("service", it.service).put("model", it.model))
-            }
-        })
-        resume?.let {
-            root.put("resume", JSONObject()
-                .put("songId", it.songId).put("versionId", it.versionId)
-                .put("positionMs", it.positionMs))
-        }
-        root.put("history", JSONArray().apply {
-            history.forEach {
-                put(JSONObject()
-                    .put("songId", it.songId).put("versionId", it.versionId)
-                    .put("playedAtMs", it.playedAtMs))
+                    .put("title", it.title).put("service", it.service).put("model", it.model)
+                    .put("artist", it.artist))
             }
         })
         root.put("ignored", JSONArray().apply {
             ignored.forEach { put(it) }
         })
+        if (includeState) putState(root)
         return root
     }
 
-    private fun load(root: JSONObject) {
+    private fun parse(root: JSONObject): Parsed {
+        val out = Parsed()
         val sa = root.optJSONArray("songs") ?: JSONArray()
         for (i in 0 until sa.length()) {
             val o = sa.getJSONObject(i)
-            songs += SongEntity(
+            out.songs += SongEntity(
                 o.getString("id"), o.getString("title"), o.getString("baseKey"),
                 o.getLong("createdAtMs"), o.getBoolean("starred"), o.getBoolean("heard"),
                 o.optString("lyrics"), o.optString("prompt"),
@@ -331,25 +518,26 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
         val va = root.optJSONArray("versions") ?: JSONArray()
         for (i in 0 until va.length()) {
             val o = va.getJSONObject(i)
-            versions += VersionEntity(
+            out.versions += VersionEntity(
                 o.getString("id"), o.getString("songId"), o.getString("label"),
                 o.getString("uri"), o.getString("fileName"),
-                o.getLong("durationMs"), o.optString("format"),
+                o.getLong("durationMs"), o.optString("format"), o.optString("artist"),
             )
         }
         val pa = root.optJSONArray("pending") ?: JSONArray()
         for (i in 0 until pa.length()) {
             val o = pa.getJSONObject(i)
-            pending += PendingEntity(
+            out.pending += PendingEntity(
                 o.getString("id"), o.getString("uri"), o.getString("fileName"),
                 o.getLong("durationMs"), o.getLong("dateMs"),
                 if (o.isNull("suggestedSongId")) null else o.optString("suggestedSongId"),
                 o.optString("lyrics"), o.optString("prompt"),
                 o.optString("title"), o.optString("service"), o.optString("model"),
+                o.optString("artist"),
             )
         }
         root.optJSONObject("resume")?.let {
-            resume = ResumeEntity(
+            out.resume = ResumeEntity(
                 songId = it.getString("songId"),
                 versionId = it.getString("versionId"),
                 positionMs = it.getLong("positionMs"),
@@ -358,28 +546,47 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
         val ha = root.optJSONArray("history") ?: JSONArray()
         for (i in 0 until ha.length()) {
             val o = ha.getJSONObject(i)
-            history += HistoryEntity(
+            out.history += HistoryEntity(
                 o.getString("songId"), o.getString("versionId"), o.getLong("playedAtMs"),
             )
         }
         val ia = root.optJSONArray("ignored") ?: JSONArray()
         for (i in 0 until ia.length()) {
-            ignored += ia.getString(i)
+            out.ignored += ia.getString(i)
         }
+        return out
     }
 }
 
 object LibraryStore {
-    fun create(context: Context): LibraryDao =
-        JsonLibraryDao(File(context.applicationContext.filesDir, "amateur-library.json"))
+    private val lock = Any()
+    private var shared: JsonLibraryDao? = null
+
+    /**
+     * The one store instance of this process. The playback service and the
+     * activity both run here; two independent instances over the same file
+     * would each hold their own in-memory copy and overwrite each other's
+     * writes.
+     */
+    fun shared(context: Context): LibraryDao = synchronized(lock) {
+        shared ?: JsonLibraryDao(
+            File(context.applicationContext.filesDir, "amateur-library.json")
+        ).also { shared = it }
+    }
+
+    /** Kept for existing callers; same shared instance. */
+    fun create(context: Context): LibraryDao = shared(context)
 
     fun inMemory(): LibraryDao = JsonLibraryDao(null)
+
+    /** Test hook: forget the process-wide instance. */
+    internal fun resetSharedForTests() = synchronized(lock) { shared = null }
 }
 
 fun SongEntity.toModel() = Song(id, title, baseKey, createdAtMs, starred, heard, lyrics, prompt, service, model)
 fun Song.toEntity() = SongEntity(id, title, baseKey, createdAtMs, starred, heard, lyrics, prompt, service, model)
-fun VersionEntity.toModel() = SongVersion(id, songId, label, uri, fileName, durationMs, format)
-fun SongVersion.toEntity() = VersionEntity(id, songId, label, uri, fileName, durationMs, format)
-fun PendingEntity.toModel() = PendingItem(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt, title, service, model)
-fun PendingItem.toEntity() = PendingEntity(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt, title, service, model)
+fun VersionEntity.toModel() = SongVersion(id, songId, label, uri, fileName, durationMs, format, artist)
+fun SongVersion.toEntity() = VersionEntity(id, songId, label, uri, fileName, durationMs, format, artist)
+fun PendingEntity.toModel() = PendingItem(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt, title, service, model, artist)
+fun PendingItem.toEntity() = PendingEntity(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt, title, service, model, artist)
 fun HistoryEntity.toModel() = PlayHistoryEntry(songId, versionId, playedAtMs)

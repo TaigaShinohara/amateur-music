@@ -24,6 +24,74 @@ class Library(private val dao: LibraryDao) {
 
     fun isEmpty(): Boolean = dao.songCount() == 0 && dao.pending().isEmpty()
 
+    fun songIdOfVersion(versionId: String): String? = dao.songIdOfVersion(versionId)
+
+    /** URIs the library already knows (versions, inbox, ignore list). */
+    fun knownUris(): Set<String> {
+        val snap = snapshot()
+        return snap.songs.flatMap { it.versions.map { v -> v.uri } }.toSet() +
+            snap.pending.map { it.uri }.toSet() + dao.ignoredUris()
+    }
+
+    /**
+     * Plans (without changing anything) what a finished, successful scan
+     * says about files that have disappeared; see [ScanCleanup].
+     */
+    fun planScanCleanup(scanned: List<ScannedFile>, probe: (String) -> UriState): ScanCleanup.Plan {
+        val snap = snapshot()
+        return ScanCleanup.plan(
+            versions = snap.songs.flatMap { it.versions },
+            pending = snap.pending,
+            scanned = scanned,
+            knownUris = knownUris(),
+            probe = probe,
+        )
+    }
+
+    /**
+     * Applies a [ScanCleanup.Plan] as one write. A song left without any
+     * version goes too; resume and history entries that pointed at removed
+     * rows go with them. The files' URIs are NOT added to the ignore list:
+     * a file that comes back should be importable again.
+     * Returns the ids of the versions that were removed.
+     */
+    fun applyScanCleanup(plan: ScanCleanup.Plan): Set<String> {
+        if (plan.isEmpty) return emptySet()
+        return dao.batched {
+            val snap = snapshot()
+            for ((versionId, newUri) in plan.relinkVersions) {
+                val v = snap.version(versionId) ?: continue
+                dao.upsertVersion(v.copy(uri = newUri).toEntity())
+            }
+            for ((pendingId, newUri) in plan.relinkPending) {
+                val p = snap.pending.firstOrNull { it.id == pendingId } ?: continue
+                dao.upsertPending(p.copy(uri = newUri).toEntity())
+            }
+            plan.removePendingIds.forEach { dao.deletePending(it) }
+            val removed = mutableSetOf<String>()
+            for (versionId in plan.removeVersionIds) {
+                if (snap.version(versionId) == null) continue
+                dao.deleteVersion(versionId)
+                removed += versionId
+            }
+            for (swv in snap.songs) {
+                if (swv.versions.isNotEmpty() && swv.versions.all { it.id in removed }) {
+                    dao.deleteSong(swv.song.id)
+                    dao.clearHistoryForSong(swv.song.id)
+                    if (snap.resume?.songId == swv.song.id) dao.clearResume()
+                }
+            }
+            if (snap.resume != null && snap.resume.versionId in removed) dao.clearResume()
+            removed
+        }
+    }
+
+    /** Whole-library JSON for the 書き出し file. */
+    fun exportJson(): String = dao.exportJson()
+
+    /** Replaces the library from an exported file; false = not a library. */
+    fun importJson(json: String): Boolean = dao.importJson(json)
+
     /** Import scanned files: known URIs are skipped, the rest are bundled,
      *  sent to a new song, or parked in 入れる when undecidable.
      *  The whole import is one write batch (OP-10): N files used to mean
@@ -53,6 +121,7 @@ class Library(private val dao: LibraryDao) {
                         fileName = file.fileName,
                         durationMs = file.durationMs,
                         format = file.fileName.substringAfterLast('.', ""),
+                        artist = file.artist?.trim().orEmpty(),
                     )
                     dao.upsertVersion(v.toEntity())
                     newVersions++
@@ -75,6 +144,7 @@ class Library(private val dao: LibraryDao) {
                         fileName = file.fileName,
                         durationMs = file.durationMs,
                         format = file.fileName.substringAfterLast('.', ""),
+                        artist = file.artist?.trim().orEmpty(),
                     )
                     dao.upsertSong(song.toEntity())
                     dao.upsertVersion(v.toEntity())
@@ -89,6 +159,7 @@ class Library(private val dao: LibraryDao) {
                             fileName = file.fileName,
                             durationMs = file.durationMs,
                             dateMs = file.dateMs,
+                            artist = file.artist?.trim().orEmpty(),
                         ).toEntity()
                     )
                     newPending++
@@ -147,6 +218,7 @@ class Library(private val dao: LibraryDao) {
                 fileName = item.fileName,
                 durationMs = item.durationMs,
                 format = item.fileName.substringAfterLast('.', ""),
+                artist = item.artist,
             ).toEntity()
         )
         dao.deletePending(pendingId)
@@ -183,6 +255,7 @@ class Library(private val dao: LibraryDao) {
                 title = owner.song.title,
                 service = owner.song.service,
                 model = owner.song.model,
+                artist = version.artist,
             ).toEntity()
         )
         return true
