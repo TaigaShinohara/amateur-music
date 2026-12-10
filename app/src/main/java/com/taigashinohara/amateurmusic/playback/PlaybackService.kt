@@ -217,7 +217,7 @@ class PlaybackService : MediaLibraryService() {
             packageName,
         )
 
-    private fun <T> browseDenied(): ListenableFuture<LibraryResult<T>> =
+    private fun <T : Any> browseDenied(): ListenableFuture<LibraryResult<T>> =
         Futures.immediateFuture(
             LibraryResult.ofError<T>(LibraryResult.RESULT_ERROR_PERMISSION_DENIED)
         )
