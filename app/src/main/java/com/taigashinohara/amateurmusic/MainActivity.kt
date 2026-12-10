@@ -49,6 +49,9 @@ import com.taigashinohara.amateurmusic.app.AppEnv
 import com.taigashinohara.amateurmusic.app.ArtworkLoader
 import com.taigashinohara.amateurmusic.app.AuditionController
 import com.taigashinohara.amateurmusic.app.ImportController
+import com.taigashinohara.amateurmusic.app.PlaybackController
+import com.taigashinohara.amateurmusic.app.PlaybackEvents
+import com.taigashinohara.amateurmusic.app.QueueController
 import com.taigashinohara.amateurmusic.app.styleDialogButtons
 import com.taigashinohara.amateurmusic.app.ScreenHost
 import com.taigashinohara.amateurmusic.data.ArtworkCache
@@ -104,20 +107,16 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private val io = Executors.newSingleThreadExecutor()
 
-    /** Play preflight (file-existence check) runs on its own executor,
-     *  beside the play request — never in front of it, never queued behind
-     *  a Downloads scan on [io]. */
-    private val playIo = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var library: Library
     private lateinit var env: AppEnv
     private val state get() = env.state
+    private lateinit var playback: PlaybackController
+    private lateinit var queueCtl: QueueController
     private lateinit var importer: ImportController
     private lateinit var audition: AuditionController
     private lateinit var artwork: ArtworkLoader
 
-    private var lastSleepFiredAtMs = -1L
-    private var fallbackSleep: SleepTimerController? = null
 
     /** Last highlighted LRC line, so the polling loop updates the highlight
      *  and scrolls only when the sung line actually changes. */
@@ -125,25 +124,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private var cachedLrcKey: String? = null
     private var cachedLrcLines: List<LrcLine>? = null
 
-    private var controllerFuture: ListenableFuture<MediaController>? = null
-    private var controller: MediaController? = null
-    // Every play request goes through this gate: it owns the connection
-    // state, queues requests while connecting, retries once, and turns a
-    // dead connection into an on-screen error (see PlaybackGate).
-    private val gate = PlaybackGate()
-    // If the session connection fails for good, playback falls back to a
-    // local ExoPlayer held here (see FallbackState). One-way switch: while
-    // it is active the gate is never consulted again.
-    private val fallback = FallbackState()
-    private var localPlayer: ExoPlayer? = null
-    /** Short human-readable summary of the most recent connection
-     *  failure, shown in the error/fallback messages; the full exception
-     *  goes to the log (tag AmateurPlayback). */
-    private var lastConnectError: String? = null
-    private var connectSeq = 0
-    private var lastPlayRequestSongId: String? = null
-    private var pollingStarted = false
-    private var destroyed = false
 
     // System-bar insets, captured by the window-insets listener and used
     // to keep every bar (tab bar / mini player / content) clear of the
@@ -186,7 +166,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private var lastSearchRenderMs = 0L
     private val searchRenderRunnable = Runnable {
         lastSearchRenderMs = android.os.SystemClock.uptimeMillis()
-        if (!destroyed) render()
+        if (!env.destroyed) render()
     }
 
     private val screenHost = object : ScreenHost {
@@ -194,6 +174,81 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         override fun scheduleRender() = this@MainActivity.scheduleRender()
         override fun refresh() = this@MainActivity.refresh()
         override fun adoptSnapshot(snap: LibrarySnapshot) = this@MainActivity.adoptSnapshot(snap)
+    }
+
+    private val playbackEvents = object : PlaybackEvents {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            // The artwork scale animation starts HERE, in the state-change
+            // callback: renderSheet() picks the previous resting scale up and
+            // animates from it (in the polling loop the listener's own rebuild
+            // would already have replaced the artwork at its final scale).
+            if (state.sheetOpen) {
+                artScaleFrom = if (isPlaying) 0.86f else 1f
+                scheduleRender()
+            }
+        }
+
+        override fun onTrackChanged() {
+            lastLrcIndex = -2 // new song: recompute the sung line
+        }
+
+        override fun onPollTick(player: Player?) = syncPlayerViews(player)
+    }
+
+    /** Keeps the mini player and the sheet's moving parts in step with the
+     *  player between renders: the play/pause glyphs, the scrubber and times,
+     *  the sleep-timer countdown and the sung lyrics line. */
+    private fun syncPlayerViews(c: Player?) {
+        val playing = c?.isPlaying == true
+        if (c != null && miniPlayView != null && playing != miniPlayShowingPlaying) {
+            miniPlayShowingPlaying = playing
+            miniPlayView?.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
+            miniPlayView?.contentDescription = if (playing) "一時停止" else "再生"
+        }
+        if (c == null || !state.sheetOpen) return
+        val seek = sheetFrame.findViewWithTag<SeekBar>("seek")
+        val remain = sheetFrame.findViewWithTag<TextView>("remain")
+        val elapsed = sheetFrame.findViewWithTag<TextView>("elapsed")
+        val play = sheetFrame.findViewWithTag<ImageView>("playbtn")
+        val dragging = seek?.isPressed == true
+        if (seek != null && !dragging) {
+            val dur = c.duration
+            if (dur > 0 && seek.max != dur.toInt()) seek.max = dur.toInt()
+            seek.progress = c.currentPosition.toInt()
+        }
+        if (!dragging) {
+            if (remain != null) {
+                val left = (c.duration - c.currentPosition).coerceAtLeast(0)
+                remain.text = "-${Ui.formatDuration(left)}"
+            }
+            if (elapsed != null) elapsed.text = Ui.formatDuration(c.currentPosition)
+        }
+        if (play != null && playing != sheetPlayShowingPlaying) {
+            sheetPlayShowingPlaying = playing
+            play.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
+            play.contentDescription = if (playing) "一時停止" else "再生"
+        }
+        // Live sleep-timer countdown update while active.
+        if (state.sleepDeadlineMs != null || state.sleepEndOfTrack) {
+            sheetFrame.findViewWithTag<TextView>("sleeptimer")?.text =
+                SleepTimer.activeLabel(System.currentTimeMillis(), state.sleepDeadlineMs, state.sleepEndOfTrack)
+        }
+        // Live LRC synced lyrics auto-follow: when the sung line changes,
+        // the two affected rows are re-bound and the list scrolls the new
+        // line into view.
+        if (state.sheetTab == 0) {
+            val snap = state.snapshot
+            val song = state.currentVersionId?.let { snap?.version(it) }?.let { snap?.song(it.songId) }?.song
+            val lrcLines = song?.let { cachedLrcFor(it) }
+            if (lrcLines != null) {
+                val idx = Lrc.lineIndexAt(lrcLines, c.currentPosition)
+                if (idx != lastLrcIndex) {
+                    lastLrcIndex = idx
+                    sheetList.setLrcIndex(idx)
+                    if (idx >= 0) sheetList.scrollToLrc(idx)
+                }
+            }
+        }
     }
 
     private val shelfActions = object : ShelfActions {
@@ -240,10 +295,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private var contentPadAnimator: android.animation.ValueAnimator? = null
     private var contentPadBottom = -1
 
-    /** The version the parallel preflight found missing, so the player-error
-     *  path does not stack a second toast on the "file not found" one. */
-    private var notFoundVersionId: String? = null
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Ui.applyTheme(this)
@@ -258,8 +309,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         env = AppEnv(this, library, io, mainHandler)
         env.screen = screenHost
         importer = ImportController(env)
-        audition = AuditionController(env) { activePlayer() }
         artwork = ArtworkLoader(env)
+        audition = AuditionController(env) { playback.activePlayer() }
+        playback = PlaybackController(env, audition, artwork, playbackEvents)
+        queueCtl = QueueController(env, playback, audition)
+        playback.queue = queueCtl
         // Rotation recreates the activity; the selected tab / sheet survive
         // through the saved state. The sleep timer does not need it: it
         // lives in the service and is re-read from the session extras when
@@ -358,7 +412,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             SampleData.seedIfEmpty(this, library)
             mainHandler.post { refresh() }
         }
-        applyGateActions(gate.ensureConnected())
+        playback.start()
         importer.start()
     }
 
@@ -375,24 +429,17 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onDestroy() {
-        saveFallbackResume()
-        fallbackSleep?.release()
         // Stop the position polling loop and any pending sleep-timer callback
         // with this instance: before this fix, every rotation left another
         // loop running forever against a detached view hierarchy.
-        destroyed = true
+        env.destroyed = true
         sheetDriver?.cancel()
         contentPadAnimator?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         importer.stop()
-        controllerFuture?.let { MediaController.releaseFuture(it) }
-        // The fallback player is owned by this activity: closing the
-        // screen ends its playback (the session player is unaffected).
-        localPlayer?.release()
-        localPlayer = null
+        playback.release()
         audition.release()
         io.shutdown()
-        playIo.shutdown()
         super.onDestroy()
     }
 
@@ -499,14 +546,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      *  player in line with it: a deleted / unbundled / retired / vanished
      *  version must not stay queued (it would keep playing). */
     private fun adoptSnapshot(snap: LibrarySnapshot) {
-        if (destroyed) return
+        if (env.destroyed) return
         state.snapshot = snap
-        purgeStaleQueueItems(snap)
+        queueCtl.purgeStaleItems(snap)
         val current = state.currentVersionId
         if (current == null) {
             state.currentVersionId = snap.resume?.versionId
         } else if (!snap.hasVersion(current)) {
-            state.currentVersionId = activePlayer()?.currentMediaItem?.mediaId
+            state.currentVersionId = playback.activePlayer()?.currentMediaItem?.mediaId
                 ?.takeIf { snap.hasVersion(it) }
             if (state.currentVersionId == null) {
                 state.loadedSongId = null
@@ -517,48 +564,17 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     /**
-     * Removes from the player exactly the queue entries whose version no
-     * longer exists. The song that is playing keeps playing unless it is
-     * itself gone, in which case the player moves on to the next entry; an
-     * emptied queue stops playback.
-     */
-    private fun purgeStaleQueueItems(snap: LibrarySnapshot) {
-        val p = activePlayer() ?: return
-        val count = p.mediaItemCount
-        if (count == 0) return
-        val ids = (0 until count).map { p.getMediaItemAt(it).mediaId }
-        val stale = QueueOps.staleIndices(ids) { snap.hasVersion(it) }
-        if (stale.isEmpty()) return
-        for (index in stale) { // highest first: earlier indices stay valid
-            state.queue.removeAt(index)
-            p.removeMediaItem(index)
-        }
-        if (p.mediaItemCount == 0) {
-            p.stop()
-            p.clearMediaItems()
-            state.queue.clear()
-            state.currentVersionId = null
-            state.loadedSongId = null
-            state.sheetOpen = false
-        } else {
-            state.currentVersionId = p.currentMediaItem?.mediaId
-            state.currentVersionId?.let { id -> snap.version(id)?.let { state.loadedSongId = it.songId } }
-        }
-        persistQueue()
-    }
-
-    /**
      * Coalesced render. Player callbacks and background completions arrive
      * in bursts (a transition fires several listeners at once);
      * scheduleRender() folds a burst into ONE rebuild on the next frame.
      * Direct user actions call render() — their feedback must be immediate.
      */
     private fun scheduleRender() {
-        if (destroyed || renderQueued) return
+        if (env.destroyed || renderQueued) return
         renderQueued = true
         mainHandler.post {
             renderQueued = false
-            if (!destroyed) render()
+            if (!env.destroyed) render()
         }
     }
 
@@ -684,7 +700,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
         miniPlayer.addView(texts)
-        val playing = activePlayer()?.isPlaying == true
+        val playing = playback.activePlayer()?.isPlaying == true
         val play = ImageView(this).apply {
             setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
             contentDescription = if (playing) "一時停止" else "再生"
@@ -783,7 +799,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     /** Feeds the expanded player sheet's list for the loaded song. */
     private fun renderSheet(snap: LibrarySnapshot) {
-        val player = activePlayer()
+        val player = playback.activePlayer()
         val positionMs = player?.currentPosition
             ?: (snap.resume?.takeIf { it.versionId == state.currentVersionId }?.positionMs ?: 0L)
         val current = state.currentVersionId?.let { snap.version(it) }
@@ -928,7 +944,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     sheetClosing = false
                     state.sheetOpen = false
                     sheetFrame.translationY = 0f
-                    if (!destroyed) render()
+                    if (!env.destroyed) render()
                 }
             },
         )
@@ -1012,597 +1028,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     // ---------- playback ----------
 
-    /**
-     * Interprets the gate's decisions. This is the ONLY place connections
-     * are started, plays are executed, and connection errors are shown —
-     * one path, so a request cannot fall between two half-paths again.
-     */
-    private fun applyGateActions(actions: List<PlaybackGate.Action>) {
-        for (action in actions) {
-            when (action) {
-                PlaybackGate.Action.Connect -> startConnectAttempt()
-                is PlaybackGate.Action.Execute -> executePlaySong(action.songId, action.playWhenReady)
-                PlaybackGate.Action.ShowConnectError -> onSessionUnavailable()
-            }
-        }
-    }
-
-    /**
-     * Fires when a connection attempt produces neither success nor failure
-     * within [CONNECT_TIMEOUT_MS]: the stuck future is released (it can
-     * never block retries again) and the gate decides — retry, or tell
-     * the user.
-     */
-    private val connectTimeoutRunnable = Runnable {
-        controllerFuture?.let { MediaController.releaseFuture(it) }
-        controllerFuture = null
-        lastConnectError = "接続がタイムアウトしました"
-        Log.w(TAG, "MediaController connection timed out after ${CONNECT_TIMEOUT_MS}ms")
-        if (!destroyed) applyGateActions(gate.onConnectTimeout())
-    }
-
-    private fun startConnectAttempt() {
-        val attempt = ++connectSeq
-        try {
-            val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
-            val future = MediaController.Builder(this, token)
-                .setListener(controllerListener)
-                .buildAsync()
-            controllerFuture = future
-            future.addListener({
-                if (attempt != connectSeq || destroyed) return@addListener
-                mainHandler.removeCallbacks(connectTimeoutRunnable)
-                controller = try {
-                    future.get()
-                } catch (e: Exception) {
-                    // Never swallow a connection failure silently: the full
-                    // exception goes to the log, a short reason is kept for
-                    // the on-screen message.
-                    val cause = (e as? ExecutionException)?.cause ?: e
-                    Log.e(TAG, "MediaController connection failed", cause)
-                    lastConnectError = shortConnectReason(cause)
-                    null
-                }
-                val c = controller
-                if (c == null) {
-                    applyGateActions(gate.onConnectFailed())
-                    return@addListener
-                }
-                if (fallback.onControllerConnected()) {
-                    // The fallback player already owns playback: a late
-                    // session connection must not take over (no double
-                    // playback, no queue theft). Release it and move on.
-                    Log.w(TAG, "controller connected while fallback is active; releasing it")
-                    controller = null
-                    MediaController.releaseFuture(future)
-                    return@addListener
-                }
-                lastConnectError = null
-                c.addListener(playerListener)
-                startPositionPolling()
-                // A play request queued while connecting runs NOW.
-                applyGateActions(gate.onConnected())
-                // The service restores the saved queue and keeps the sleep
-                // timer: pick both up from what the session already holds.
-                adoptPlayerState(c)
-                readSleepExtras(c.sessionExtras)
-                render()
-            }, MoreExecutors.directExecutor())
-            mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
-        } catch (e: Exception) {
-            // Token construction itself can throw (e.g. a manifest without the
-            // Media3 service action). Log it and keep the reason — the gate
-            // turns it into a retry, then the fallback / visible error.
-            Log.e(TAG, "MediaController connection could not start", e)
-            lastConnectError = shortConnectReason(e)
-            applyGateActions(gate.onConnectFailed())
-        }
-    }
-
-    /** Session-level updates from the service: the sleep timer's state. */
-    private val controllerListener = object : MediaController.Listener {
-        override fun onExtrasChanged(controller: MediaController, extras: Bundle) {
-            readSleepExtras(extras)
-        }
-    }
-
-    private fun readSleepExtras(extras: Bundle) {
-        val deadline = extras.getLong(SleepTimerExtras.KEY_DEADLINE_MS, -1L)
-        state.sleepDeadlineMs = deadline.takeIf { it > System.currentTimeMillis() }
-        state.sleepEndOfTrack = extras.getBoolean(SleepTimerExtras.KEY_END_OF_TRACK, false)
-        val firedAt = extras.getLong(SleepTimerExtras.KEY_FIRED_AT_MS, 0L)
-        if (lastSleepFiredAtMs >= 0L && firedAt > lastSleepFiredAtMs && firedAt > 0L) {
-            Toast.makeText(this, "スリープタイマーで停止しました", Toast.LENGTH_SHORT).show()
-        }
-        lastSleepFiredAtMs = firedAt
-        if (!destroyed) scheduleRender()
-    }
-
-    /** Takes over whatever the session already holds (a queue the service
-     *  restored after a restart, or one this activity did not start). */
-    private fun adoptPlayerState(c: Player) {
-        if (c.mediaItemCount == 0) return
-        val ids = (0 until c.mediaItemCount).map { c.getMediaItemAt(it).mediaId }
-        state.queue.setAll(ids)
-        c.currentMediaItem?.mediaId?.let { id ->
-            state.currentVersionId = id
-            state.snapshot?.version(id)?.let { state.loadedSongId = it.songId }
-        }
-        c.setPlaybackSpeed(state.playbackSpeed)
-    }
-
-    /** One-line reason for the screen; the full exception is in the log. */
-    private fun shortConnectReason(e: Throwable): String = when {
-        e is IllegalArgumentException &&
-            e.message?.contains("Failed to resolve SessionToken") == true ->
-            "再生サービスの宣言が見つかりません"
-        e is SecurityException -> "再生サービスの権限エラーです"
-        else -> e.message?.takeIf { it.isNotBlank() }?.take(48)
-            ?: e.javaClass.simpleName
-    }
-
-    private fun showConnectErrorToast() {
-        val reason = lastConnectError?.let { "（理由：$it）" } ?: ""
-        Toast.makeText(
-            this,
-            "再生の準備ができませんでした$reason",
-            Toast.LENGTH_LONG,
-        ).show()
-    }
-
-    // ---------- local fallback player ----------
-
-    /** The player every screen reads and controls: the session controller
-     *  normally, the local fallback player once it has taken over. Both
-     *  are Media3 [Player]s, so all transport code is shared. */
-    private fun activePlayer(): Player? =
-        if (fallback.active) localPlayer else controller
-
-    /**
-     * The session connection failed for good. If a song was waiting, it
-     * starts on the local fallback player instead of dying with the
-     * connection; with nothing waiting, the error is simply shown.
-     */
-    private fun onSessionUnavailable() {
-        val songId = fallback.onSessionUnavailable(lastPlayRequestSongId)
-        if (songId == null) {
-            showConnectErrorToast()
-            return
-        }
-        startFallbackPlayback(songId, announce = true)
-    }
-
-    /**
-     * Plays [songId] on the local fallback player. Honest limits, told to
-     * the user when the fallback takes over: no media notification / lock
-     * screen controls, and playback ends when this screen is closed,
-     * because the activity owns the player.
-     */
-    private fun startFallbackPlayback(songId: String, announce: Boolean) {
-        try {
-            ensureLocalPlayer()
-        } catch (e: Exception) {
-            Log.e(TAG, "local fallback player could not be created", e)
-            lastConnectError = shortConnectReason(e)
-            showConnectErrorToast()
-            return
-        }
-        if (announce) {
-            // The full explanation (with the reason) is shown the first time
-            // the fallback takes over; later takeovers use the short form.
-            // The limit itself (playback ends when the screen closes) is
-            // safety information and stays in both.
-            val firstTime = !prefs().getBoolean("fallbackAnnounced", false)
-            if (firstTime) {
-                prefs().edit().putBoolean("fallbackAnnounced", true).apply()
-                val reason = lastConnectError?.let { "（理由：$it）" } ?: ""
-                Toast.makeText(
-                    this,
-                    "再生サービスに接続できませんでした$reason。簡易再生します（画面を閉じると再生は止まります）",
-                    Toast.LENGTH_LONG,
-                ).show()
-            } else {
-                Toast.makeText(
-                    this,
-                    "接続できませんでした。簡易再生中（画面を閉じると止まります）",
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-        }
-        executePlaySong(songId)
-    }
-
-    private fun ensureLocalPlayer(): ExoPlayer {
-        localPlayer?.let { return it }
-        val p = ExoPlayer.Builder(this)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                    .build(),
-                /* handleAudioFocus = */ true,
-            )
-            .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_LOCAL)
-            .build()
-        p.addListener(playerListener)
-        localPlayer = p
-        fallbackSleep = SleepTimerController(
-            scheduler = HandlerScheduler(mainHandler),
-            now = { System.currentTimeMillis() },
-            pause = {
-                localPlayer?.pause()
-                Toast.makeText(this, "スリープタイマーで停止しました", Toast.LENGTH_SHORT).show()
-            },
-            onChanged = { timer, _ ->
-                state.sleepDeadlineMs = timer.deadlineMs
-                state.sleepEndOfTrack = timer.endOfTrack
-                scheduleRender()
-            },
-        )
-        startPositionPolling()
-        return p
-    }
-
-    private val playerListener = object : Player.Listener {
-        override fun onIsPlayingChanged(isPlaying: Boolean) {
-            // The artwork scale animation starts HERE, in the state-change
-            // callback: renderSheet() picks the previous resting scale up and
-            // animates from it (in the polling loop the listener's own rebuild
-            // would already have replaced the artwork at its final scale).
-            if (state.sheetOpen) {
-                artScaleFrom = if (isPlaying) 0.86f else 1f
-                scheduleRender()
-            }
-            if (!isPlaying) saveFallbackResume()
-        }
-
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            if (fallback.active) {
-                // Only the local fallback player is the activity's own: the
-                // session player's sleep timer / history live in the service.
-                fallbackSleep?.onMediaItemTransition(
-                    auto = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
-                        reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT,
-                )
-            }
-            mediaItem?.mediaId?.let { mediaId ->
-                state.currentVersionId = mediaId
-                state.snapshot?.version(mediaId)?.let { version ->
-                    state.loadedSongId = version.songId
-                    if (fallback.active &&
-                        reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
-                    ) {
-                        io.execute {
-                            library.recordPlay(
-                                version.songId, version.id, System.currentTimeMillis(),
-                            )
-                        }
-                    }
-                    artwork.ensure(version.id)
-                }
-            }
-            syncQueueFromPlayer()
-            lastLrcIndex = -2 // new song: recompute the sung line
-            scheduleRender()
-        }
-
-        override fun onPlaybackStateChanged(playbackState: Int) {
-            if (fallback.active && playbackState == Player.STATE_ENDED) {
-                fallbackSleep?.onPlaybackEnded()
-            }
-        }
-
-        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
-            // Queue edits (ours, or a lock-screen skip changing the
-            // timeline) keep the model and the persisted copy in step.
-            syncQueueFromPlayer()
-        }
-
-        override fun onPlayerError(error: PlaybackException) {
-            // A dead file (deleted/moved after import) or an undecodable
-            // format must not fail silently: surface it, and move on to the
-            // next queued song when there is one. If the parallel preflight
-            // already reported this exact file as missing, its message is the
-            // clearer one — do not stack this one on top.
-            val erroredId = activePlayer()?.currentMediaItem?.mediaId
-            if (erroredId != null && erroredId == notFoundVersionId) {
-                notFoundVersionId = null
-            } else {
-                Toast.makeText(
-                    this@MainActivity,
-                    "このファイルは再生できませんでした",
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-            val c = activePlayer() ?: return
-            if (c.hasNextMediaItem()) {
-                c.seekToNextMediaItem()
-                c.prepare()
-                c.play()
-            }
-        }
-    }
-
-    /**
-     * The one entry point for "play this song" (shelf rows, the resume
-     * card, the mini player and the Now play button all land here).
-     *
-     * The choice is reflected on screen immediately (the mini player
-     * shows the tapped song even while the connection is still being
-     * established), the file's existence is checked before anything is
-     * queued, and the gate then guarantees the request either reaches
-     * play() or ends in a visible error.
-     */
-    private fun requestPlaySong(songId: String) {
-        audition.stop()
-        val snap = state.snapshot ?: return
-        val version = chosenVersion(snap, songId)
-        version?.let { state.currentVersionId = it.id }
-        render()
-        lastPlayRequestSongId = songId
-        // The play request goes out NOW, on this tap; the file-existence
-        // check and the jacket extraction run BESIDE it (own executor),
-        // never in front of it. Once the fallback owns playback, requests
-        // never go back to the session funnel (no retries, no double play).
-        if (fallback.routeForPlay() == FallbackState.Route.LOCAL) {
-            startFallbackPlayback(songId, announce = false)
-        } else {
-            applyGateActions(gate.requestPlay(songId))
-        }
-        if (version != null) {
-            // The jacket lands when it lands; the sheet / mini player
-            // swap it in on arrival (ensureArtwork re-renders).
-            artwork.ensure(version.id)
-            // The existence check, in parallel: a file deleted/moved
-            // after import must still be reported honestly — but as a
-            // follow-up, not a gate. If the player has already taken
-            // the song and the file turns out to be gone, stop it and
-            // say why; if the player errors first, its own path (with
-            // the not-found suppression) covers it.
-            playIo.execute {
-                if (isUriPlayable(version.uri)) return@execute
-                mainHandler.post {
-                    // A newer tap supersedes this request.
-                    if (destroyed || lastPlayRequestSongId != songId) return@post
-                    val c = activePlayer() ?: return@post
-                    if (c.currentMediaItem?.mediaId != version.id) return@post
-                    notFoundVersionId = version.id
-                    c.stop()
-                    Toast.makeText(
-                        this@MainActivity,
-                        "ファイルが見つかりませんでした（削除・移動された可能性があります）",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                }
-            }
-        }
-    }
-
-    /** True when [uriStr] can actually be opened for reading right now. */
-    private fun isUriPlayable(uriStr: String): Boolean {
-        return try {
-            val uri = Uri.parse(uriStr)
-            when (uri.scheme) {
-                "content" -> contentResolver.openInputStream(uri)?.use { true } ?: false
-                "file" -> uri.path?.let { File(it).exists() } ?: false
-                else -> true // Unknown scheme: let the player try; its error path reports.
-            }
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    /** The version a play of [songId] starts with: the resume version for
-     *  the resume song, the latest version otherwise. */
-    private fun chosenVersion(snap: LibrarySnapshot, songId: String): SongVersion? {
-        val swv = snap.song(songId) ?: return null
-        return when {
-            snap.resume?.songId == songId ->
-                swv.versions.firstOrNull { it.id == snap.resume.versionId }
-                    ?: swv.versions.lastOrNull()
-            else -> swv.versions.lastOrNull()
-        }
-    }
-
-    /** Executes a play on the active player (session controller, or the
-     *  local fallback player once it has taken over). If the session
-     *  player was expected but lost anyway, the request re-enters the
-     *  funnel instead of being dropped. */
-    private fun executePlaySong(songId: String, playWhenReady: Boolean = true) {
-        val snap = state.snapshot ?: return
-        val c = activePlayer() ?: run {
-            applyGateActions(gate.requestPlay(songId, playWhenReady))
-            return
-        }
-        // Playlist = the list the user is looking at: ShelfQuery's visible
-        // list (filter, search and sort applied), one chosen version per
-        // song, so playing from ★だけ never advances into unstarred songs.
-        // Items and the start index are built in a single pass so they can
-        // never drift apart.
-        val visible = ShelfQuery.visible(snap, state.filter, state.searchQuery, state.sort)
-        val items = mutableListOf<MediaItem>()
-        var startIndex = -1
-        var startPos = 0L
-        for (swv in visible) {
-            val chosen = chosenVersion(snap, swv.song.id) ?: continue
-            val item = mediaItem(chosen.id) ?: continue
-            if (swv.song.id == songId) {
-                startIndex = items.size
-                state.currentVersionId = chosen.id
-                if (snap.resume?.songId == songId) startPos = snap.resume.positionMs
-            }
-            items.add(item)
-        }
-        if (items.isEmpty() || startIndex < 0) return
-        state.loadedSongId = songId
-        c.setMediaItems(items, startIndex, startPos)
-        c.setPlaybackSpeed(state.playbackSpeed)
-        c.prepare()
-        c.playWhenReady = playWhenReady
-        // The queue model takes the same ids in the same order. Persisting
-        // it (restart restore), the history entry and the "heard" flag are
-        // the service's job: it sees this playlist arrive and the first
-        // audible play, whether or not this screen is still around.
-        state.queue.setAll(items.map { it.mediaId })
-        persistQueue()
-        if (fallback.active) {
-            val startedVersion = state.currentVersionId
-            io.execute {
-                library.setHeard(songId)
-                if (startedVersion != null) {
-                    library.recordPlay(songId, startedVersion, System.currentTimeMillis())
-                }
-            }
-        }
-        render()
-        if (playWhenReady) armStartWatchdog()
-    }
-
-    /** The playback service persists the real queue for the restart
-     *  restore. The activity writes it itself only while the local
-     *  fallback player (no service) is the one playing. */
-    private fun persistQueue() {
-        if (!fallback.active) return
-        val index = activePlayer()?.currentMediaItemIndex ?: 0
-        prefs().edit()
-            .putString("queueIds", state.queue.serialize())
-            .putInt("queueIndex", index)
-            .apply()
-    }
-
-    /** Mirrors the player's timeline into the queue model (the timeline
-     *  is the truth after transitions and external edits, e.g. lock
-     *  screen skips). */
-    private fun syncQueueFromPlayer() {
-        val p = activePlayer() ?: return
-        if (p.mediaItemCount == 0) return
-        val ids = (0 until p.mediaItemCount).map { p.getMediaItemAt(it).mediaId }
-        if (ids != state.queue.ids) {
-            state.queue.setAll(ids)
-        }
-        persistQueue()
-    }
-
-    /**
-     * After a play is issued, check once that sound is actually on its
-     * way. The silent case this catches: play() is accepted but playback
-     * never begins (e.g. audio focus held by another app) — no error is
-     * delivered, the position just never moves. A deliberate pause clears
-     * playWhenReady, so it never trips this (PlaybackRules.startStalled).
-     */
-    private fun armStartWatchdog() {
-        mainHandler.postDelayed(object : Runnable {
-            override fun run() {
-                if (destroyed) return
-                val c = activePlayer() ?: return
-                if (PlaybackRules.startStalled(
-                        isPlaying = c.isPlaying,
-                        isBuffering = c.playbackState == Player.STATE_BUFFERING,
-                        playWhenReady = c.playWhenReady,
-                    )
-                ) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "再生が始まりませんでした（他のアプリが音声を使用中の可能性があります）",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                }
-            }
-        }, START_WATCHDOG_MS)
-    }
-
-    private fun startPositionPolling() {
-        if (pollingStarted) return
-        pollingStarted = true
-        mainHandler.post(object : Runnable {
-            override fun run() {
-                if (destroyed) return
-                val c = activePlayer()
-                val playing = c?.isPlaying == true
-                if (c != null && miniPlayView != null && playing != miniPlayShowingPlaying) {
-                    miniPlayShowingPlaying = playing
-                    miniPlayView?.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
-                    miniPlayView?.contentDescription = if (playing) "一時停止" else "再生"
-                }
-                if (c != null && state.sheetOpen) {
-                    val seek = sheetFrame.findViewWithTag<SeekBar>("seek")
-                    val remain = sheetFrame.findViewWithTag<TextView>("remain")
-                    val elapsed = sheetFrame.findViewWithTag<TextView>("elapsed")
-                    val play = sheetFrame.findViewWithTag<ImageView>("playbtn")
-                    val dragging = seek?.isPressed == true
-                    if (seek != null && !dragging) {
-                        val dur = c.duration
-                        if (dur > 0 && seek.max != dur.toInt()) seek.max = dur.toInt()
-                        seek.progress = c.currentPosition.toInt()
-                    }
-                    if (!dragging) {
-                        if (remain != null) {
-                            val left = (c.duration - c.currentPosition).coerceAtLeast(0)
-                            remain.text = "-${Ui.formatDuration(left)}"
-                        }
-                        if (elapsed != null) elapsed.text = Ui.formatDuration(c.currentPosition)
-                    }
-                    if (play != null && playing != sheetPlayShowingPlaying) {
-                        sheetPlayShowingPlaying = playing
-                        play.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
-                        play.contentDescription = if (playing) "一時停止" else "再生"
-                    }
-                    // Live sleep-timer countdown update while active.
-                    if (state.sleepDeadlineMs != null || state.sleepEndOfTrack) {
-                        sheetFrame.findViewWithTag<TextView>("sleeptimer")?.text =
-                            SleepTimer.activeLabel(System.currentTimeMillis(), state.sleepDeadlineMs, state.sleepEndOfTrack)
-                    }
-                    // Live LRC synced lyrics auto-follow: when the sung line
-                    // changes, the two affected rows are re-bound and the
-                    // list scrolls the new line into view.
-                    if (state.sheetTab == 0) {
-                        val snap = state.snapshot
-                        val song = state.currentVersionId?.let { snap?.version(it) }?.let { snap?.song(it.songId) }?.song
-                        val lrcLines = song?.let { cachedLrcFor(it) }
-                        if (lrcLines != null) {
-                            val idx = Lrc.lineIndexAt(lrcLines, c.currentPosition)
-                            if (idx != lastLrcIndex) {
-                                lastLrcIndex = idx
-                                sheetList.setLrcIndex(idx)
-                                if (idx >= 0) sheetList.scrollToLrc(idx)
-                            }
-                        }
-                    }
-                }
-                mainHandler.postDelayed(this, POLL_MS)
-            }
-        })
-    }
-
-    /** With the session player the service saves the position. Only the
-     *  local fallback player (no service) is saved from here. */
-    private fun saveFallbackResume() {
-        if (!fallback.active) return
-        val c = activePlayer() ?: return
-        val versionId = c.currentMediaItem?.mediaId ?: return
-        val snap = state.snapshot ?: return
-        val version = snap.version(versionId) ?: return
-        // A track that ran to the end stores 0, not its end, as the resume
-        // point (PlaybackRules), so the next play does not finish instantly.
-        val dur = c.duration.takeIf { it > 0 } ?: version.durationMs
-        val pos = PlaybackRules.resumePosition(c.currentPosition, dur)
-        io.execute { library.saveResume(version.songId, version.id, pos) }
-    }
-
-    /** A queue item for [versionId]. The jacket is referenced by URI (no
-     *  disk read here, no picture bytes through the session IPC); the
-     *  service extracts it ahead of playback. */
-    private fun mediaItem(versionId: String): MediaItem? {
-        val snap = state.snapshot ?: return null
-        return MediaItems.build(snap, versionId, EmbeddedArtwork.uri(this, versionId))
-    }
-
     override fun onPlaySong(songId: String) {
         // Play in place: the tapped song starts where the user is (shelf /
         // inbox) and the mini player appears with it; tapping the mini player
         // opens the player sheet.
-        requestPlaySong(songId)
+        playback.requestPlaySong(songId)
     }
 
     override fun onOpenNow() {
@@ -1613,93 +1043,21 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         closeSheet()
     }
 
-    override fun onTogglePlayPause() {
-        audition.stop()
-        val c = activePlayer()
-        if (c != null && c.mediaItemCount > 0) {
-            if (c.isPlaying) {
-                c.pause()
-            } else {
-                // play() alone does not restart a player that ran to the end
-                // (STATE_ENDED) or stopped on an error (STATE_IDLE): rewind /
-                // re-prepare first, then play.
-                when (c.playbackState) {
-                    Player.STATE_ENDED -> c.seekToDefaultPosition()
-                    Player.STATE_IDLE -> c.prepare()
-                }
-                c.play()
-                armStartWatchdog()
-            }
-            render()
-            return
-        }
-        // Nothing is loaded in the player (or the controller is not up yet):
-        // start the song on screen through the funnel — the displayed song
-        // first, the resume song second.
-        val snap = state.snapshot ?: return
-        val songId = state.currentVersionId?.let { snap.version(it)?.songId }
-            ?: snap.resume?.songId
-            ?: return
-        requestPlaySong(songId)
-    }
+    override fun onTogglePlayPause() = playback.togglePlayPause()
 
-    /** Transport buttons on いま: walk the existing shelf-order playlist —
-     *  the same queue the lock-screen next/previous already uses. */
-    override fun onNextTrack() {
-        try {
-            activePlayer()?.seekToNext()
-        } catch (_: Exception) {
-            // No live player (e.g. JVM tests): nothing to skip.
-        }
-    }
+    override fun onNextTrack() = playback.nextTrack()
 
-    override fun onPreviousTrack() {
-        try {
-            activePlayer()?.seekToPrevious()
-        } catch (_: Exception) {
-            // No live player (e.g. JVM tests): nothing to skip.
-        }
-    }
+    override fun onPreviousTrack() = playback.previousTrack()
 
-    // --- transport additions ---------------------------------------
+    override fun onToggleShuffle() = playback.toggleShuffle()
 
-    override fun onToggleShuffle() {
-        val p = activePlayer() ?: return
-        p.shuffleModeEnabled = !p.shuffleModeEnabled
-        render()
-    }
+    override fun onToggleRepeat() = playback.toggleRepeat()
 
-    override fun onToggleRepeat() {
-        val p = activePlayer() ?: return
-        // OFF -> ALL -> ONE -> OFF, the mainstream cycle; the sheet's
-        // repeat icon shows the "1" while ONE is active.
-        p.repeatMode = when (p.repeatMode) {
-            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
-            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
-            else -> Player.REPEAT_MODE_OFF
-        }
-        render()
-    }
+    override fun onSeekBy(deltaMs: Long) = playback.seekBy(deltaMs)
 
-    override fun onSeekBy(deltaMs: Long) {
-        val p = activePlayer() ?: return
-        p.seekTo(PlaybackRules.seekTarget(p.currentPosition, deltaMs, p.duration))
-        render()
-    }
+    override fun onSpeedTap() = playback.cycleSpeed()
 
-    override fun onSpeedTap() {
-        val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-        val next = speeds.firstOrNull { it > state.playbackSpeed + 0.001f } ?: speeds.first()
-        state.playbackSpeed = next
-        prefs().edit().putFloat("speed", next).apply()
-        activePlayer()?.setPlaybackSpeed(next)
-        render()
-    }
-
-    override fun onVolumeChange(level: Int) {
-        getSystemService(android.media.AudioManager::class.java)
-            ?.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, level, 0)
-    }
+    override fun onVolumeChange(level: Int) = playback.setVolume(level)
 
     override fun onSheetTab(index: Int) {
         state.sheetTab = index
@@ -1714,42 +1072,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     // --- queue editing ---------------------------------------------
 
-    override fun onQueueMove(index: Int, delta: Int) {
-        val p = activePlayer() ?: return
-        val edit = state.queue.move(index, index + delta)
-        if (edit is QueueState.Edit.Move) {
-            p.moveMediaItem(edit.from, edit.to)
-        }
-        persistQueue()
-        render()
-    }
+    override fun onQueueMove(index: Int, delta: Int) = queueCtl.move(index, delta)
 
-    override fun onQueueRemove(index: Int) {
-        val p = activePlayer() ?: return
-        val wasCurrent = p.currentMediaItemIndex == index
-        state.queue.removeAt(index)
-        p.removeMediaItem(index)
-        if (p.mediaItemCount == 0) {
-            state.currentVersionId = null
-            state.loadedSongId = null
-            state.sheetOpen = false
-        } else if (wasCurrent) {
-            state.currentVersionId = p.currentMediaItem?.mediaId
-            state.snapshot?.version(state.currentVersionId ?: "")?.let { state.loadedSongId = it.songId }
-        }
-        persistQueue()
-        render()
-    }
+    override fun onQueueRemove(index: Int) = queueCtl.remove(index)
 
-    override fun onQueueJump(index: Int) {
-        audition.stop()
-        val p = activePlayer() ?: return
-        if (index !in 0 until p.mediaItemCount) return
-        p.seekTo(index, 0L)
-        p.prepare()
-        p.play()
-        render()
-    }
+    override fun onQueueJump(index: Int) = queueCtl.jump(index)
 
     override fun onSongLongPress(songId: String) {
         val snap = state.snapshot ?: return
@@ -1760,8 +1087,8 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             .setTitle(song.title)
             .setItems(arrayOf("次に再生", "あとで再生", starLabel, "共有")) { _, which ->
                 when (which) {
-                    0 -> insertIntoQueue(songId, next = true)
-                    1 -> insertIntoQueue(songId, next = false)
+                    0 -> queueCtl.insertIntoQueue(songId, next = true)
+                    1 -> queueCtl.insertIntoQueue(songId, next = false)
                     2 -> onToggleStar(songId)
                     3 -> shareSong(song, swv.versions.lastOrNull())
                 }
@@ -1798,38 +1125,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
     }
 
-    private fun insertIntoQueue(songId: String, next: Boolean) {
-        val snap = state.snapshot ?: return
-        val version = chosenVersion(snap, songId) ?: return
-        val p = activePlayer()
-        if (p == null || p.mediaItemCount == 0) {
-            // No queue to insert into: "play next" degrades to playing
-            // the song (its visible-list queue starts from it).
-            onPlaySong(songId)
-            return
-        }
-        val edit = if (next) {
-            state.queue.insertNext(version.id, p.currentMediaItemIndex)
-        } else {
-            state.queue.appendLater(version.id)
-        }
-        when (edit) {
-            is QueueState.Edit.Insert -> {
-                val item = mediaItem(version.id) ?: return
-                p.addMediaItem(edit.index, item)
-            }
-            is QueueState.Edit.Move -> p.moveMediaItem(edit.from, edit.to)
-            else -> Unit // None: already queued next / is the current song
-        }
-        persistQueue()
-        Toast.makeText(
-            this,
-            if (next) "次に再生します" else "あとで再生に入れました",
-            Toast.LENGTH_SHORT,
-        ).show()
-        render()
-    }
-
     // --- delete / discard ------------------------------------------
 
     override fun onDeleteSong(song: Song) {
@@ -1847,7 +1142,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 // everything else stays queued.
                 io.execute {
                     library.deleteSong(song.id)
-                    mainHandler.post { if (!destroyed) refresh() }
+                    mainHandler.post { if (!env.destroyed) refresh() }
                 }
             }
             .setNegativeButton("やめる", null)
@@ -1866,7 +1161,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 if (audition.pendingId == item.id) audition.stop()
                 io.execute {
                     library.discardPending(item.id)
-                    mainHandler.post { if (!destroyed) refresh() }
+                    mainHandler.post { if (!env.destroyed) refresh() }
                 }
             }
             .setNegativeButton("やめる", null)
@@ -1892,38 +1187,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             .show().apply { styleDialogButtons() }
     }
 
-    override fun onSelectVersion(versionId: String) {
-        val snap = state.snapshot ?: return
-        val target = snap.version(versionId) ?: return
-        val c = activePlayer()
-        val pos = c?.currentPosition
-            ?: snap.resume?.takeIf { it.songId == target.songId }?.positionMs
-            ?: 0L
-        val plan = PlaybackRules.versionSwitchPlan(
-            positionMs = pos,
-            newDurationMs = target.durationMs,
-            playWhenReady = c?.playWhenReady == true,
-        )
-        state.currentVersionId = versionId
-        io.execute { library.saveResume(target.songId, target.id, plan.positionMs) }
-        if (c != null && c.mediaItemCount > 0) {
-            val currentIdx = c.currentMediaItemIndex
-            val currentSongId = c.currentMediaItem?.mediaId?.let { snap.version(it)?.songId }
-            if (currentSongId == target.songId && currentIdx in 0 until c.mediaItemCount) {
-                mediaItem(versionId)?.let { replacement ->
-                    val updatedItems = (0 until c.mediaItemCount).map { i ->
-                        if (i == currentIdx) replacement else c.getMediaItemAt(i)
-                    }
-                    c.setMediaItems(updatedItems, currentIdx, plan.positionMs)
-                    c.playWhenReady = plan.playWhenReady
-                    c.prepare()
-                    state.queue.setAll(updatedItems.map { it.mediaId })
-                    persistQueue()
-                }
-            }
-        }
-        render()
-    }
+    override fun onSelectVersion(versionId: String) = playback.selectVersion(versionId)
 
     override fun onToggleStar(songId: String) {
         val snap = state.snapshot ?: return
@@ -1934,9 +1198,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
     }
 
-    override fun onSeekTo(positionMs: Long) {
-        activePlayer()?.seekTo(positionMs)
-    }
+    override fun onSeekTo(positionMs: Long) = playback.seekTo(positionMs)
 
     override fun onSleepTimerTap() {
         val minutesList = SleepTimer.OPTIONS_MINUTES
@@ -1949,27 +1211,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     which == minutesList.size -> SleepTimer.END_OF_TRACK
                     else -> 0
                 }
-                setSleepTimer(mode)
+                playback.setSleepTimer(mode)
             }
             .setNegativeButton("やめる", null)
             .show().apply { styleDialogButtons() }
-    }
-
-    /** Sets the timer where it runs: in the playback service (so it keeps
-     *  working with this screen gone), or on the local fallback player. */
-    private fun setSleepTimer(mode: Int) {
-        if (fallback.active) {
-            fallbackSleep?.apply(mode)
-            return
-        }
-        val c = controller
-        if (c == null) {
-            Toast.makeText(this, "再生サービスに接続できていません", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val args = Bundle().apply { putInt(SleepTimerExtras.ARG_MODE, mode) }
-        c.sendCustomCommand(SessionCommand(SleepTimerExtras.COMMAND_SET, Bundle.EMPTY), args)
-        // The label follows the session extras the service publishes back.
     }
 
     override fun onPermissionAllow() = importer.onPermissionAllow()
