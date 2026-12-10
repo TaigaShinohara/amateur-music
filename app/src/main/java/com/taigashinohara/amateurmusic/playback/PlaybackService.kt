@@ -218,7 +218,9 @@ class PlaybackService : MediaLibraryService() {
         )
 
     private fun <T> browseDenied(): ListenableFuture<LibraryResult<T>> =
-        Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_PERMISSION_DENIED))
+        Futures.immediateFuture(
+            LibraryResult.ofError<T>(LibraryResult.RESULT_ERROR_PERMISSION_DENIED)
+        )
 
     private val libraryCallback = object : MediaLibrarySession.Callback {
         override fun onConnect(
