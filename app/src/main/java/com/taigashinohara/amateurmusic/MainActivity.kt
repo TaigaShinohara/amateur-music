@@ -52,6 +52,7 @@ import com.taigashinohara.amateurmusic.app.ImportController
 import com.taigashinohara.amateurmusic.app.PlaybackController
 import com.taigashinohara.amateurmusic.app.PlaybackEvents
 import com.taigashinohara.amateurmusic.app.QueueController
+import com.taigashinohara.amateurmusic.app.SongActions
 import com.taigashinohara.amateurmusic.app.styleDialogButtons
 import com.taigashinohara.amateurmusic.app.ScreenHost
 import com.taigashinohara.amateurmusic.data.ArtworkCache
@@ -113,6 +114,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private val state get() = env.state
     private lateinit var playback: PlaybackController
     private lateinit var queueCtl: QueueController
+    private lateinit var actions: SongActions
     private lateinit var importer: ImportController
     private lateinit var audition: AuditionController
     private lateinit var artwork: ArtworkLoader
@@ -277,7 +279,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             }
         }
 
-        override fun onSortTap() = showSortDialog()
+        override fun onSortTap() = actions.showSortDialog()
 
         override fun onFilter(filter: ShelfFilter) {
             state.filter = filter
@@ -314,6 +316,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         playback = PlaybackController(env, audition, artwork, playbackEvents)
         queueCtl = QueueController(env, playback, audition)
         playback.queue = queueCtl
+        actions = SongActions(env, playback, queueCtl, audition)
         // Rotation recreates the activity; the selected tab / sheet survive
         // through the saved state. The sleep timer does not need it: it
         // lives in the service and is re-read from the session extras when
@@ -1078,144 +1081,19 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onQueueJump(index: Int) = queueCtl.jump(index)
 
-    override fun onSongLongPress(songId: String) {
-        val snap = state.snapshot ?: return
-        val swv = snap.song(songId) ?: return
-        val song = swv.song
-        val starLabel = if (song.starred) "★ お気に入りを外す" else "★ お気に入りに入れる"
-        AlertDialog.Builder(this)
-            .setTitle(song.title)
-            .setItems(arrayOf("次に再生", "あとで再生", starLabel, "共有")) { _, which ->
-                when (which) {
-                    0 -> queueCtl.insertIntoQueue(songId, next = true)
-                    1 -> queueCtl.insertIntoQueue(songId, next = false)
-                    2 -> onToggleStar(songId)
-                    3 -> shareSong(song, swv.versions.lastOrNull())
-                }
-            }
-            .setNegativeButton("閉じる", null)
-            .show().apply { styleDialogButtons() }
-    }
+    override fun onSongLongPress(songId: String) = actions.showSongMenu(songId)
 
-    private fun shareSong(song: Song, version: SongVersion?) {
-        try {
-            val uri = version?.uri?.let { Uri.parse(it) }
-            val intent = if (uri != null && uri.scheme == "content") {
-                Intent(Intent.ACTION_SEND).apply {
-                    type = "audio/*"
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    putExtra(Intent.EXTRA_SUBJECT, song.title)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-            } else {
-                val text = buildString {
-                    append(song.title)
-                    if (song.service.isNotBlank()) append(" (${song.service})")
-                    if (song.lyrics.isNotBlank()) append("\n\n").append(song.lyrics)
-                }
-                Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, song.title)
-                    putExtra(Intent.EXTRA_TEXT, text)
-                }
-            }
-            startActivity(Intent.createChooser(intent, "曲を共有"))
-        } catch (_: Exception) {
-            Toast.makeText(this, "共有できるアプリが見つかりませんでした", Toast.LENGTH_SHORT).show()
-        }
-    }
+    override fun onDeleteSong(song: Song) = actions.confirmDeleteSong(song)
 
-    // --- delete / discard ------------------------------------------
-
-    override fun onDeleteSong(song: Song) {
-        AlertDialog.Builder(this)
-            .setTitle("この曲を削除しますか？")
-            .setMessage(
-                "「${song.title}」をアプリから外します。\n" +
-                    "ファイルは端末に残りますが、このアプリでは二度と取り込みません。\n" +
-                    "（安全のため、実ファイルの削除は行いません）"
-            )
-            .setPositiveButton("削除する") { _, _ ->
-                // Only this song's versions leave the queue (the snapshot
-                // that follows drives adoptSnapshot -> purgeStaleQueueItems):
-                // if it is playing the player moves on to the next entry,
-                // everything else stays queued.
-                io.execute {
-                    library.deleteSong(song.id)
-                    mainHandler.post { if (!env.destroyed) refresh() }
-                }
-            }
-            .setNegativeButton("やめる", null)
-            .show().apply { styleDialogButtons() }
-    }
-
-    override fun onDiscardPending(item: PendingItem) {
-        AlertDialog.Builder(this)
-            .setTitle("このファイルを破棄しますか？")
-            .setMessage(
-                "「${item.fileName}」をアプリから外します。\n" +
-                    "ファイルは端末に残りますが、このアプリでは二度と取り込みません。\n" +
-                    "（安全のため、実ファイルの削除は行いません）"
-            )
-            .setPositiveButton("破棄する") { _, _ ->
-                if (audition.pendingId == item.id) audition.stop()
-                io.execute {
-                    library.discardPending(item.id)
-                    mainHandler.post { if (!env.destroyed) refresh() }
-                }
-            }
-            .setNegativeButton("やめる", null)
-            .show().apply { styleDialogButtons() }
-    }
-
-    /** Sort picker: a single-choice dialog from the shelf's sort row; the
-     *  choice persists by enum name. */
-    private fun showSortDialog() {
-        val sorts = ShelfSort.entries
-        AlertDialog.Builder(this)
-            .setTitle("並び替え")
-            .setSingleChoiceItems(
-                sorts.map { it.label }.toTypedArray(),
-                sorts.indexOf(state.sort),
-            ) { dialog, which ->
-                state.sort = sorts[which]
-                prefs().edit().putString("shelfSort", state.sort.name).apply()
-                dialog.dismiss()
-                render()
-            }
-            .setNegativeButton("閉じる", null)
-            .show().apply { styleDialogButtons() }
-    }
+    override fun onDiscardPending(item: PendingItem) = actions.confirmDiscardPending(item)
 
     override fun onSelectVersion(versionId: String) = playback.selectVersion(versionId)
 
-    override fun onToggleStar(songId: String) {
-        val snap = state.snapshot ?: return
-        val starred = snap.song(songId)?.song?.starred == true
-        io.execute {
-            library.setStarred(songId, !starred)
-            mainHandler.post { refresh() }
-        }
-    }
+    override fun onToggleStar(songId: String) = actions.toggleStar(songId)
 
     override fun onSeekTo(positionMs: Long) = playback.seekTo(positionMs)
 
-    override fun onSleepTimerTap() {
-        val minutesList = SleepTimer.OPTIONS_MINUTES
-        val labels = (minutesList.map { "${it}分" } + listOf("この曲の終わり", "オフ")).toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("スリープタイマー")
-            .setItems(labels) { _, which ->
-                val mode = when {
-                    which < minutesList.size -> minutesList[which]
-                    which == minutesList.size -> SleepTimer.END_OF_TRACK
-                    else -> 0
-                }
-                playback.setSleepTimer(mode)
-            }
-            .setNegativeButton("やめる", null)
-            .show().apply { styleDialogButtons() }
-    }
+    override fun onSleepTimerTap() = actions.showSleepTimerDialog()
 
     override fun onPermissionAllow() = importer.onPermissionAllow()
 
@@ -1225,130 +1103,16 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     // ---------- unbundle / song text (R2-01 / R2-03) ----------
 
-    override fun onUnbundleVersion(version: SongVersion) {
-        AlertDialog.Builder(this)
-            .setTitle("このバージョンを外しますか")
-            .setMessage("「${version.fileName}」を棚から外して「入れる」に戻します。そこで束ね直したり、新しい曲にできます。")
-            .setPositiveButton("外す") { _, _ ->
-                // The version leaves the queue through the same purge as a
-                // delete (only its own entry is removed).
-                io.execute {
-                    library.unbundleVersion(version.id)
-                    mainHandler.post {
-                        // Show where it landed: close the sheet (the
-                        // version it showed is gone) and go to 入れる.
-                        state.sheetOpen = false
-                        state.tab = 1
-                        refresh()
-                    }
-                }
-            }
-            .setNegativeButton("やめる", null)
-            .show().apply { styleDialogButtons() }
-    }
+    override fun onUnbundleVersion(version: SongVersion) = actions.confirmUnbundle(version)
 
-    override fun onEditSongText(song: Song) {
-        fun field(hint: String, value: String, lines: Int) = EditText(this).apply {
-            this.hint = hint
-            setText(value)
-            minLines = lines
-        }
-        // The title is edited here too; it goes through Library.renameSong
-        // (baseKey stays, so bundling is untouched).
-        val title = field("曲名", song.title, 1)
-        val lyrics = field("歌詞", song.lyrics, 3)
-        val prompt = field("プロンプト", song.prompt, 2)
-        val service = field("サービス（例：Suno）", song.service, 1)
-        val model = field("モデル（例：v4）", song.model, 1)
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(Ui.dp(this@MainActivity, 16), 0, Ui.dp(this@MainActivity, 16), 0)
-            addView(title)
-            addView(lyrics)
-            addView(prompt)
-            addView(service)
-            addView(model)
-        }
-        val scroll = ScrollView(this).apply { addView(box) }
-        AlertDialog.Builder(this)
-            .setTitle("曲名・歌詞・プロンプトを編集")
-            .setView(scroll)
-            .setPositiveButton("保存") { _, _ ->
-                io.execute {
-                    library.renameSong(song.id, title.text.toString())
-                    library.setSongText(
-                        song.id,
-                        lyrics.text.toString(),
-                        prompt.text.toString(),
-                        service.text.toString(),
-                        model.text.toString(),
-                    )
-                    mainHandler.post { refresh() }
-                }
-            }
-            .setNegativeButton("やめる", null)
-            .show().apply { styleDialogButtons() }
-    }
+    override fun onEditSongText(song: Song) = actions.editSongText(song)
 
-    // ---------- inbox ----------
+    override fun onPastePending(item: PendingItem) = actions.editPendingText(item)
 
-    override fun onPastePending(item: PendingItem) {
-        fun field(hint: String, value: String, lines: Int) = EditText(this).apply {
-            this.hint = hint
-            setText(value)
-            minLines = lines
-        }
-        val title = field("曲名", item.title, 1)
-        val lyrics = field("歌詞", item.lyrics, 3)
-        val prompt = field("プロンプト", item.prompt, 2)
-        val service = field("サービス（例：Suno）", item.service, 1)
-        val model = field("モデル（例：v4）", item.model, 1)
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(Ui.dp(this@MainActivity, 16), 0, Ui.dp(this@MainActivity, 16), 0)
-            addView(title)
-            addView(lyrics)
-            addView(prompt)
-            addView(service)
-            addView(model)
-        }
-        val scroll = ScrollView(this).apply { addView(box) }
-        AlertDialog.Builder(this)
-            .setTitle("曲名・歌詞・プロンプトを入力")
-            .setView(scroll)
-            .setPositiveButton("保存") { _, _ ->
-                io.execute {
-                    library.setPendingText(
-                        item.id,
-                        lyrics.text.toString(),
-                        prompt.text.toString(),
-                        title = title.text.toString(),
-                        service = service.text.toString(),
-                        model = model.text.toString(),
-                    )
-                    mainHandler.post { refresh() }
-                }
-            }
-            .setNegativeButton("やめる", null)
-            .show().apply { styleDialogButtons() }
-    }
+    override fun onResolvePending(item: PendingItem, targetSongId: String?) =
+        actions.resolvePending(item, targetSongId)
 
-    override fun onResolvePending(item: PendingItem, targetSongId: String?) {
-        if (audition.pendingId == item.id) audition.stop()
-        io.execute {
-            library.resolvePending(item.id, targetSongId)
-            // Resolving a real file can be the moment the first real song
-            // lands — the samples retire then too.
-            library.retireSamplesIfRealSongsExist()
-            mainHandler.post { refresh() }
-        }
-    }
-
-    override fun onCopyText(label: String, text: String) {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
-        Toast.makeText(this, "${label}をコピーしました", Toast.LENGTH_SHORT).show()
-    }
+    override fun onCopyText(label: String, text: String) = actions.copyText(label, text)
 
     override fun onAuditionPending(item: PendingItem) = audition.toggle(item)
 
