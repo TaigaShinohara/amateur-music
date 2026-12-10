@@ -52,6 +52,7 @@ import com.taigashinohara.amateurmusic.app.ImportController
 import com.taigashinohara.amateurmusic.app.PlaybackController
 import com.taigashinohara.amateurmusic.app.PlaybackEvents
 import com.taigashinohara.amateurmusic.app.QueueController
+import com.taigashinohara.amateurmusic.app.SheetController
 import com.taigashinohara.amateurmusic.app.SongActions
 import com.taigashinohara.amateurmusic.app.styleDialogButtons
 import com.taigashinohara.amateurmusic.app.ScreenHost
@@ -120,12 +121,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private lateinit var artwork: ArtworkLoader
 
 
-    /** Last highlighted LRC line, so the polling loop updates the highlight
-     *  and scrolls only when the sung line actually changes. */
-    private var lastLrcIndex = -2
-    private var cachedLrcKey: String? = null
-    private var cachedLrcLines: List<LrcLine>? = null
-
 
     // System-bar insets, captured by the window-insets listener and used
     // to keep every bar (tab bar / mini player / content) clear of the
@@ -136,20 +131,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private lateinit var contentFrame: FrameLayout
     private lateinit var tabBar: FrameLayout
     private lateinit var miniPlayer: LinearLayout
-    /** Full-screen overlay holding the expanded player sheet. */
-    private lateinit var sheetFrame: FrameLayout
+    private lateinit var sheet: SheetController
     private var miniPlayView: ImageView? = null
     private var miniPlayShowingPlaying: Boolean? = null
-    private var sheetPlayShowingPlaying: Boolean? = null
     private var miniVisible = false
-
-    // --- sheet / render / scroll state ---------------------------------
-    /** The sheet's slide spring: one driver for the sheet's whole life, so an
-     *  interrupted close re-opens from its current position and velocity.
-     *  [sheetClosing] is true while a close animation is in flight; the
-     *  logical [sheetOpen] flips only when it lands. */
-    private var sheetDriver: SpringDriver? = null
-    private var sheetClosing = false
 
     /** Render coalescing: at most one queued full render per frame, however
      *  many state changes arrive together. */
@@ -161,7 +146,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      *  title collapse persist without any save/restore. */
     private lateinit var shelfList: ShelfList
     private lateinit var inboxList: InboxList
-    private lateinit var sheetList: SheetList
 
     /** Search renders are debounced (first keystroke immediate, bursts
      *  coalesce into one trailing render). */
@@ -179,77 +163,18 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     private val playbackEvents = object : PlaybackEvents {
-        override fun onIsPlayingChanged(isPlaying: Boolean) {
-            // The artwork scale animation starts HERE, in the state-change
-            // callback: renderSheet() picks the previous resting scale up and
-            // animates from it (in the polling loop the listener's own rebuild
-            // would already have replaced the artwork at its final scale).
-            if (state.sheetOpen) {
-                artScaleFrom = if (isPlaying) 0.86f else 1f
-                scheduleRender()
-            }
-        }
+        override fun onIsPlayingChanged(isPlaying: Boolean) = sheet.onIsPlayingChanged(isPlaying)
 
-        override fun onTrackChanged() {
-            lastLrcIndex = -2 // new song: recompute the sung line
-        }
+        override fun onTrackChanged() = sheet.onTrackChanged()
 
-        override fun onPollTick(player: Player?) = syncPlayerViews(player)
-    }
-
-    /** Keeps the mini player and the sheet's moving parts in step with the
-     *  player between renders: the play/pause glyphs, the scrubber and times,
-     *  the sleep-timer countdown and the sung lyrics line. */
-    private fun syncPlayerViews(c: Player?) {
-        val playing = c?.isPlaying == true
-        if (c != null && miniPlayView != null && playing != miniPlayShowingPlaying) {
-            miniPlayShowingPlaying = playing
-            miniPlayView?.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
-            miniPlayView?.contentDescription = if (playing) "一時停止" else "再生"
-        }
-        if (c == null || !state.sheetOpen) return
-        val seek = sheetFrame.findViewWithTag<SeekBar>("seek")
-        val remain = sheetFrame.findViewWithTag<TextView>("remain")
-        val elapsed = sheetFrame.findViewWithTag<TextView>("elapsed")
-        val play = sheetFrame.findViewWithTag<ImageView>("playbtn")
-        val dragging = seek?.isPressed == true
-        if (seek != null && !dragging) {
-            val dur = c.duration
-            if (dur > 0 && seek.max != dur.toInt()) seek.max = dur.toInt()
-            seek.progress = c.currentPosition.toInt()
-        }
-        if (!dragging) {
-            if (remain != null) {
-                val left = (c.duration - c.currentPosition).coerceAtLeast(0)
-                remain.text = "-${Ui.formatDuration(left)}"
+        override fun onPollTick(player: Player?) {
+            val playing = player?.isPlaying == true
+            if (player != null && miniPlayView != null && playing != miniPlayShowingPlaying) {
+                miniPlayShowingPlaying = playing
+                miniPlayView?.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
+                miniPlayView?.contentDescription = if (playing) "一時停止" else "再生"
             }
-            if (elapsed != null) elapsed.text = Ui.formatDuration(c.currentPosition)
-        }
-        if (play != null && playing != sheetPlayShowingPlaying) {
-            sheetPlayShowingPlaying = playing
-            play.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
-            play.contentDescription = if (playing) "一時停止" else "再生"
-        }
-        // Live sleep-timer countdown update while active.
-        if (state.sleepDeadlineMs != null || state.sleepEndOfTrack) {
-            sheetFrame.findViewWithTag<TextView>("sleeptimer")?.text =
-                SleepTimer.activeLabel(System.currentTimeMillis(), state.sleepDeadlineMs, state.sleepEndOfTrack)
-        }
-        // Live LRC synced lyrics auto-follow: when the sung line changes,
-        // the two affected rows are re-bound and the list scrolls the new
-        // line into view.
-        if (state.sheetTab == 0) {
-            val snap = state.snapshot
-            val song = state.currentVersionId?.let { snap?.version(it) }?.let { snap?.song(it.songId) }?.song
-            val lrcLines = song?.let { cachedLrcFor(it) }
-            if (lrcLines != null) {
-                val idx = Lrc.lineIndexAt(lrcLines, c.currentPosition)
-                if (idx != lastLrcIndex) {
-                    lastLrcIndex = idx
-                    sheetList.setLrcIndex(idx)
-                    if (idx >= 0) sheetList.scrollToLrc(idx)
-                }
-            }
+            if (player != null) sheet.syncWithPlayer(player, playing)
         }
     }
 
@@ -287,11 +212,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
     }
 
-    /** The scale the sheet's artwork animates FROM on the next sheet render
-     *  (the previous resting scale); set by the play-state listener and
-     *  consumed by renderSheet(). */
-    private var artScaleFrom: Float? = null
-
     /** The mini player's content-padding animator, so a flip mid-animation
      *  restarts from the current padding instead of jumping. */
     private var contentPadAnimator: android.animation.ValueAnimator? = null
@@ -316,6 +236,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         playback = PlaybackController(env, audition, artwork, playbackEvents)
         queueCtl = QueueController(env, playback, audition)
         playback.queue = queueCtl
+        sheet = SheetController(env, playback, artwork, this)
         actions = SongActions(env, playback, queueCtl, audition)
         // Rotation recreates the activity; the selected tab / sheet survive
         // through the saved state. The sleep timer does not need it: it
@@ -345,18 +266,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         // The expanded player sheet is the topmost layer: it covers the
         // tabs and the mini player while open (Apple Music style) and
         // supports smooth vertical drag-to-dismiss.
-        sheetFrame = SheetDragLayout(this, sheetHost).apply {
-            setBackgroundColor(Ui.BG)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            tag = "sheetframe"
-            visibility = View.GONE
-        }
-        root.addView(sheetFrame)
+        root.addView(sheet.frame)
         shelfList = ShelfList(this, this, shelfActions)
         inboxList = InboxList(this, this)
-        sheetList = SheetList(this, this)
         setContentView(root)
         // Until the first snapshot lands the content area shows a quiet
         // loading state, not a blank background; render() replaces it.
@@ -381,7 +293,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             object : androidx.activity.OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     if (state.sheetOpen) {
-                        closeSheet()
+                        sheet.close()
                     } else {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -406,7 +318,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             }
             // The sheet is full-screen: its own content keeps clear of
             // the status bar and the gesture area instead.
-            sheetFrame.setPadding(0, bars.top, 0, bars.bottom)
+            sheet.frame.setPadding(0, bars.top, 0, bars.bottom)
             applyContentPadding()
             insets
         }
@@ -436,7 +348,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         // with this instance: before this fix, every rotation left another
         // loop running forever against a detached view hierarchy.
         env.destroyed = true
-        sheetDriver?.cancel()
+        sheet.cancelAnimation()
         contentPadAnimator?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         importer.stop()
@@ -614,7 +526,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             }
             tag = "miniplayer"
             visibility = View.GONE
-            setOnClickListener { openSheet() }
+            setOnClickListener { sheet.open() }
         }
         // The bar itself answers the press: it is the sheet's door.
         Motion.pressable(bar, Ui.RADIUS_TILE)
@@ -787,249 +699,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             tv.setTextColor(if (active) Ui.ACCENT else Ui.MUTED)
             tv.setTypeface(tv.typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
         }
-        sheetFrame.visibility = if (state.sheetOpen) View.VISIBLE else View.GONE
-        // When closed, drop the sheet's views too — a GONE frame still
-        // holding the last song's sheet would be stale weight (and made
-        // the closed state unverifiable in JVM tests).
-        if (state.sheetOpen) {
-            renderSheet(snap)
-        } else {
-            sheetFrame.removeAllViews()
-            sheetList.clear()
-        }
+        sheet.update(snap)
         updateMiniPlayer(snap)
     }
-
-    /** Feeds the expanded player sheet's list for the loaded song. */
-    private fun renderSheet(snap: LibrarySnapshot) {
-        val player = playback.activePlayer()
-        val positionMs = player?.currentPosition
-            ?: (snap.resume?.takeIf { it.versionId == state.currentVersionId }?.positionMs ?: 0L)
-        val current = state.currentVersionId?.let { snap.version(it) }
-        val song = current?.let { snap.song(it.songId) }?.song
-            ?: snap.resume?.let { snap.song(it.songId) }?.song
-        val swv = song?.let { snap.song(it.id) }
-        if (song == null || current == null || swv == null) {
-            // Defensive only: the sheet opens solely while a song is loaded.
-            sheetFrame.removeAllViews()
-            sheetList.clear()
-            return
-        }
-        if (sheetList.view.parent !== sheetFrame) {
-            sheetFrame.removeAllViews()
-            sheetFrame.addView(sheetList.view)
-        }
-        // Queue rows: the model order, the player's current index marked. The
-        // sub line (version label + duration) tells versions of different
-        // songs apart at a glance.
-        val currentIndex = player?.currentMediaItemIndex ?: -1
-        // With shuffle on, the player does not walk the list top to
-        // bottom. 「つぎ」 shows the order the tracks will really play in
-        // (the timeline's shuffle order); every row still carries its REAL
-        // queue index, so jump / remove act on the right entry.
-        val shuffleOn = player?.shuffleModeEnabled == true
-        val playOrder: List<Int> =
-            if (shuffleOn && player != null && state.queue.ids.size == player.mediaItemCount) {
-                val timeline = player.currentTimeline
-                QueueOps.playOrder(
-                    state.queue.ids.size, timeline.getFirstWindowIndex(true),
-                ) { timeline.getNextWindowIndex(it, Player.REPEAT_MODE_OFF, true) }
-            } else {
-                state.queue.ids.indices.toList()
-            }
-        val queueEntries = playOrder.map { i ->
-            val versionId = state.queue.ids[i]
-            val v = snap.version(versionId)
-            val owner = v?.let { snap.song(it.songId) }?.song
-            QueueEntryView(
-                versionId = versionId,
-                title = owner?.title ?: v?.fileName ?: versionId,
-                sub = listOf(v?.label ?: "", v?.let { Ui.formatDuration(it.durationMs) } ?: "")
-                    .filter { it.isNotEmpty() }.joinToString(" ・ "),
-                isCurrent = i == currentIndex,
-                queueIndex = i,
-            )
-        }
-        val historyEntries = snap.history.take(HISTORY_ROWS).mapNotNull { h ->
-            val owner = snap.song(h.songId)?.song ?: return@mapNotNull null
-            HistoryEntryView(
-                songId = h.songId,
-                title = owner.title,
-                dateLabel = Ui.formatDate(h.playedAtMs),
-            )
-        }
-        // Timed lyrics: the current line follows the player's position.
-        val lrcLines = cachedLrcFor(song)
-        val lrcIndex = lrcLines?.let { Lrc.lineIndexAt(it, positionMs) } ?: -1
-        val lrcIndexChanged = lrcIndex != lastLrcIndex
-        lastLrcIndex = lrcIndex
-        val isPlayingNow = player?.isPlaying == true
-        sheetPlayShowingPlaying = isPlayingNow
-        val audioManager = getSystemService(android.media.AudioManager::class.java)
-        // The artwork "breathes" with playback as a real transition: the
-        // header (and its artwork, at the new resting scale) is rebuilt when
-        // the play state flips, so the artwork starts at the PREVIOUS
-        // resting scale in the same frame (before any draw) and animates
-        // home — 300ms with a small overshoot (the motion budget is 400ms).
-        val fromScale = artScaleFrom
-        artScaleFrom = null
-        sheetList.update(
-            SheetState(
-                song = song,
-                swv = swv,
-                current = current,
-                isPlaying = isPlayingNow,
-                positionMs = positionMs,
-                sheetTab = state.sheetTab,
-                sleepLabel = SleepTimer.activeLabel(
-                    System.currentTimeMillis(), state.sleepDeadlineMs, state.sleepEndOfTrack,
-                ),
-                queueEntries = queueEntries,
-                historyEntries = historyEntries,
-                shuffleOn = shuffleOn,
-                // Manual reordering is a list-order operation; while the
-                // player plays in shuffled order it would be misleading.
-                reorderEnabled = !shuffleOn,
-                repeatMode = player?.repeatMode ?: Player.REPEAT_MODE_OFF,
-                speed = state.playbackSpeed,
-                volumeMax = audioManager?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0,
-                volumeLevel = audioManager?.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0,
-                crossfadeOn = prefs().getBoolean("crossfade", false),
-                artworkBitmap = artwork.bitmap(current.id),
-                lrcLines = lrcLines,
-                lrcIndex = lrcIndex,
-            ),
-        ) {
-            // The rows are in place now.
-            if (fromScale != null && Motion.animationsEnabled(this)) {
-                val art = sheetFrame.findViewWithTag<View>("artwork")
-                val targetScale = if (player?.isPlaying == true) 1f else 0.86f
-                if (art != null && fromScale != targetScale) {
-                    art.scaleX = fromScale
-                    art.scaleY = fromScale
-                    art.animate().scaleX(targetScale).scaleY(targetScale)
-                        .setDuration(300)
-                        .setInterpolator(android.view.animation.OvershootInterpolator(0.7f))
-                        .start()
-                }
-            }
-            // Keep the sung LRC line in view — but only when the line
-            // actually changed, so the sheet's periodic refresh never fights
-            // the user's own scrolling through the lyrics.
-            if (state.sheetTab == 0 && lrcLines != null && lrcIndex >= 0 && lrcIndexChanged) {
-                sheetList.scrollToLrc(lrcIndex)
-            }
-        }
-    }
-
-    private fun cachedLrcFor(song: Song): List<LrcLine>? {
-        val key = "${song.id}:${song.lyrics.hashCode()}"
-        if (cachedLrcKey != key) {
-            cachedLrcKey = key
-            cachedLrcLines = Lrc.parse(song.lyrics)
-        }
-        return cachedLrcLines
-    }
-
-    /** The sheet's slide driver: one spring for the sheet's whole
-     *  life, so opening, closing and interrupting either are the same
-     *  motion retargeted — never a restart (principle 5). */
-    private fun sheetSpringDriver(): SpringDriver {
-        sheetDriver?.let { return it }
-        val driver = SpringDriver(
-            SpringValue(sheetFrame.translationY),
-            Motion.SPRING_SHEET_W, Motion.SPRING_SHEET_Z,
-            apply = { sheetFrame.translationY = it },
-            onSettled = {
-                if (sheetClosing) {
-                    // The close landed: only NOW does the logical state
-                    // flip and the frame clear (render()).
-                    sheetClosing = false
-                    state.sheetOpen = false
-                    sheetFrame.translationY = 0f
-                    if (!env.destroyed) render()
-                }
-            },
-        )
-        sheetDriver = driver
-        return driver
-    }
-
-    private fun sheetHeightPx(): Float =
-        if (sheetFrame.height > 0) sheetFrame.height.toFloat()
-        else resources.displayMetrics.heightPixels.toFloat()
-
-    /** The drag layout's view of this screen's sheet state. */
-    private val sheetHost = object : SheetHost {
-        override val isSheetOpen: Boolean get() = state.sheetOpen
-
-        override fun onSheetDragStarted() {
-            sheetClosing = false
-            sheetDriver?.cancel()
-        }
-
-        override fun sheetHeightPx(): Float = this@MainActivity.sheetHeightPx()
-
-        override fun closeSheet(velocity: Float) = this@MainActivity.closeSheet(velocity)
-
-        override fun springSheetHome(fromTranslationY: Float, velocity: Float) {
-            val driver = sheetSpringDriver()
-            driver.spring.value = fromTranslationY
-            driver.spring.velocity = velocity
-            driver.retarget(0f)
-        }
-    }
-
-    /** Opens the player sheet (mini player tap). Only meaningful while a
-     *  song is loaded — the sheet has no empty state. */
-    private fun openSheet() {
-        val snap = state.snapshot ?: return
-        val hasSong = state.currentVersionId?.let { snap.version(it) } != null ||
-            snap.resume != null
-        if (!hasSong) return
-        // The sheet grows out of the mini player at the bottom of the screen:
-        // a slide on an analytic spring, interruptible at any point. JVM
-        // tests disable animations, which is the same instant path
-        // reduced-motion takes.
-        val wasClosing = sheetClosing
-        sheetClosing = false
-        state.sheetOpen = true
-        render()
-        Motion.haptic(sheetFrame, Motion.Haptic.TICK)
-        if (!Motion.animationsEnabled(this)) {
-            sheetDriver?.cancel()
-            sheetFrame.translationY = 0f
-            return
-        }
-        val driver = sheetSpringDriver()
-        if (!wasClosing && !driver.isRunning) {
-            // Fresh open: start below the screen and spring home. The
-            // value is set before the first draw of the visible frame,
-            // so the sheet is never seen at its resting place first.
-            driver.spring.value = sheetHeightPx()
-            driver.spring.velocity = 0f
-            sheetFrame.translationY = driver.spring.value
-        }
-        driver.retarget(0f)
-    }
-
-    private fun closeSheet(initialVelocity: Float = 0f) {
-        if (!state.sheetOpen || sheetClosing) return
-        Motion.haptic(sheetFrame, Motion.Haptic.TICK)
-        if (!Motion.animationsEnabled(this)) {
-            state.sheetOpen = false
-            sheetFrame.translationY = 0f
-            render()
-            return
-        }
-        sheetClosing = true
-        val driver = sheetSpringDriver()
-        driver.spring.value = sheetFrame.translationY
-        driver.spring.velocity = initialVelocity
-        driver.retarget(sheetHeightPx())
-    }
-
-    // ---------- playback ----------
 
     override fun onPlaySong(songId: String) {
         // Play in place: the tapped song starts where the user is (shelf /
@@ -1039,11 +711,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onOpenNow() {
-        openSheet()
+        sheet.open()
     }
 
     override fun onClosePlayerSheet() {
-        closeSheet()
+        sheet.close()
     }
 
     override fun onTogglePlayPause() = playback.togglePlayPause()
@@ -1062,16 +734,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onVolumeChange(level: Int) = playback.setVolume(level)
 
-    override fun onSheetTab(index: Int) {
-        state.sheetTab = index
-        render()
-    }
+    override fun onSheetTab(index: Int) = sheet.setTab(index)
 
-    override fun onCrossfadeToggle() {
-        val now = !prefs().getBoolean("crossfade", false)
-        prefs().edit().putBoolean("crossfade", now).apply()
-        render()
-    }
+    override fun onCrossfadeToggle() = sheet.toggleCrossfade()
 
     // --- queue editing ---------------------------------------------
 
