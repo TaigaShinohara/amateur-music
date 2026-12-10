@@ -5,7 +5,7 @@ import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
-import android.widget.ScrollView
+import androidx.recyclerview.widget.RecyclerView
 import kotlin.math.abs
 
 /** What the drag-to-dismiss layout needs from the screen that owns the
@@ -28,7 +28,7 @@ interface SheetHost {
 
 /**
  * Expanded player sheet container with smooth vertical drag-to-dismiss:
- * intercepts downward drags when the inner ScrollView is at scrollY == 0
+ * intercepts downward drags when the inner list is scrolled to its top
  * or when starting from the top grabber/header area. Sheet follows the
  * finger via translationY, dismisses past threshold or downward fling,
  * otherwise springs back cleanly.
@@ -43,7 +43,12 @@ class SheetDragLayout(context: Context, private val host: SheetHost) : FrameLayo
     private var dragging = false
     private var velocityTracker: VelocityTracker? = null
 
-    private fun innerScrollY(): Int = (getChildAt(0) as? ScrollView)?.scrollY ?: 0
+    /** True while the sheet's list is at its very top (or absent), so a
+     *  downward drag belongs to the sheet, not to the list. */
+    private fun innerAtTop(): Boolean {
+        val list = getChildAt(0) as? RecyclerView ?: return true
+        return !list.canScrollVertically(-1)
+    }
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         if (!host.isSheetOpen) return false
@@ -54,7 +59,7 @@ class SheetDragLayout(context: Context, private val host: SheetHost) : FrameLayo
                 startRawY = ev.rawY
                 startTranslationY = translationY
                 val inTopHeader = ev.y <= paddingTop + Ui.dp(context, 72)
-                canDrag = inTopHeader || innerScrollY() == 0
+                canDrag = inTopHeader || innerAtTop()
                 dragging = false
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
@@ -65,7 +70,7 @@ class SheetDragLayout(context: Context, private val host: SheetHost) : FrameLayo
                 val dx = ev.x - startX
                 val dy = ev.y - startY
                 if (!dragging && canDrag && dy > touchSlop && abs(dy) > abs(dx) &&
-                    (startY <= paddingTop + Ui.dp(context, 72) || innerScrollY() == 0)
+                    (startY <= paddingTop + Ui.dp(context, 72) || innerAtTop())
                 ) {
                     dragging = true
                     host.onSheetDragStarted()

@@ -64,6 +64,8 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.3")
+    // Shelf / inbox / sheet lists: RecyclerView + DiffUtil (v0.12.0).
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     // Local-only library storage (SPEC_v1: 端末内のみ).
     // Playback: Media3 ExoPlayer + MediaSession (background, lock screen).

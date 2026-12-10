@@ -4,8 +4,8 @@ import android.content.Context
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
-import android.widget.ScrollView
 import android.widget.TextView
+import androidx.recyclerview.widget.RecyclerView
 import com.taigashinohara.amateurmusic.ui.Motion
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -47,15 +47,17 @@ class ScrollPreservationTest {
         return null
     }
 
-    private fun findScrollView(root: View): ScrollView? {
-        if (root is ScrollView) return root
+    private fun findList(root: View): RecyclerView? {
+        if (root is RecyclerView) return root
         if (root is ViewGroup) {
             for (i in 0 until root.childCount) {
-                findScrollView(root.getChildAt(i))?.let { return it }
+                findList(root.getChildAt(i))?.let { return it }
             }
         }
         return null
     }
+
+    private fun idle() = shadowOf(Looper.getMainLooper()).idle()
 
     @Test
     fun shelfScrollPositionSurvivesRebuild() {
@@ -78,20 +80,45 @@ class ScrollPreservationTest {
         }
         shadowOf(Looper.getMainLooper()).idle()
         val root = activity.window.decorView
-        val sv = findScrollView(root)
-        assertTrue("shelf scroll view exists", sv != null)
-        sv!!.scrollTo(0, 80)
-        assertTrue("shelf actually scrolled (scrollY=${sv.scrollY})", sv.scrollY == 80)
+        val shelf = findList(root)
+        assertTrue("shelf list exists", shelf != null)
+        val title = findText(root, "アマチュアミュージック")!!
+        val fullTitlePx = title.textSize
+        shelf!!.scrollBy(0, 80)
+        idle()
+        assertTrue(
+            "shelf actually scrolled (offset=${shelf.computeVerticalScrollOffset()})",
+            shelf.computeVerticalScrollOffset() == 80,
+        )
+        assertTrue(
+            "large title shrank with the scroll (${title.textSize} < $fullTitlePx)",
+            title.textSize < fullTitlePx,
+        )
         // A state change that re-renders: re-tap the active filter chip.
         val chip = findText(root, "すべて")
         assertTrue("all chip exists", chip != null)
         chip!!.performClick()
-        shadowOf(Looper.getMainLooper()).idle()
-        val rebuilt = findScrollView(root)
-        assertTrue("scroll view rebuilt", rebuilt != null)
+        idle()
         assertTrue(
-            "scroll position preserved across rebuild (OP-02): ${rebuilt!!.scrollY}",
-            rebuilt.scrollY == 80,
+            "same list instance — nothing was rebuilt",
+            findList(root) === shelf,
+        )
+        assertTrue(
+            "scroll position preserved across a re-render (OP-02): " +
+                "${shelf.computeVerticalScrollOffset()}",
+            shelf.computeVerticalScrollOffset() == 80,
+        )
+        // Leaving the tab and coming back keeps each list where it was.
+        root.findViewWithTag<View>("tab-1").performClick()
+        idle()
+        assertTrue("inbox list shown", findList(root) !== shelf)
+        root.findViewWithTag<View>("tab-0").performClick()
+        idle()
+        assertTrue("shelf list is back", findList(root) === shelf)
+        assertTrue(
+            "scroll position preserved across a tab round trip: " +
+                "${shelf.computeVerticalScrollOffset()}",
+            shelf.computeVerticalScrollOffset() == 80,
         )
     }
 }

@@ -14,7 +14,12 @@ import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongVersion
 import com.taigashinohara.amateurmusic.data.SongWithVersions
 import com.taigashinohara.amateurmusic.ui.ScreenCallbacks
-import com.taigashinohara.amateurmusic.ui.Screens
+import com.taigashinohara.amateurmusic.ui.ShelfActions
+import com.taigashinohara.amateurmusic.ui.ShelfItem
+import com.taigashinohara.amateurmusic.ui.ShelfItems
+import com.taigashinohara.amateurmusic.ui.ShelfList
+import com.taigashinohara.amateurmusic.ui.ShelfSort
+import com.taigashinohara.amateurmusic.ui.ShelfState
 import com.taigashinohara.amateurmusic.ui.ShelfFilter
 import java.io.File
 import org.junit.Assert.assertTrue
@@ -56,6 +61,28 @@ class ScreenScreenshotTest {
         }
         walk(root)
         return out
+    }
+
+    /** The sheet is one virtualized list: rows below the screen do not exist
+     *  until scrolled to. These move the list to its end / back to the top. */
+    private fun scrollSheet(activity: MainActivity, toEnd: Boolean) {
+        val frame = activity.window.decorView.findViewWithTag<ViewGroup>("sheetframe")
+        val rv = frame.getChildAt(0) as androidx.recyclerview.widget.RecyclerView
+        rv.scrollToPosition(if (toEnd) rv.adapter!!.itemCount - 1 else 0)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    /** Gives a detached list a real viewport and runs its layout pass, so
+     *  its row views exist (a RecyclerView creates rows only when laid out). */
+    private fun layoutNow(v: View, widthDp: Int = 393, heightDp: Int = 915) {
+        val d = RuntimeEnvironment.getApplication().resources.displayMetrics.density
+        val w = (widthDp * d).toInt()
+        val h = (heightDp * d).toInt()
+        v.measure(
+            View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
+        )
+        v.layout(0, 0, w, h)
     }
 
     private fun launch(permissionAsked: Boolean): MainActivity {
@@ -201,7 +228,6 @@ class ScreenScreenshotTest {
         assertTrue("lyrics tab", texts.any { it == "歌詞" })
         assertTrue("prompt tab", texts.any { it == "生成情報" })
         assertTrue("sleep timer", texts.any { it.contains("スリープタイマー") })
-        assertTrue("song text edit (R2-03, +title #24)", texts.any { it == "曲名・歌詞・プロンプトを編集" })
         // v0.9.0 baseline additions, all inside the existing sheet:
         assertTrue("shuffle button (#6)", activity.window.decorView.findViewWithTag<View>("shuffle") != null)
         assertTrue("repeat button (#7)", activity.window.decorView.findViewWithTag<View>("repeat") != null)
@@ -211,8 +237,19 @@ class ScreenScreenshotTest {
         assertTrue("volume label (#41)", texts.any { it == "音量" })
         assertTrue("volume slider (#41)", activity.window.decorView.findViewWithTag<View>("volumebar") != null)
         assertTrue("queue segment (#13)", texts.any { it == "つぎ" })
-        assertTrue("delete song link (#25)", texts.any { it == "この曲を削除" })
-        assertTrue("crossfade setting (#8)", texts.any { it == "クロスフェード" })
+        // The footer (edit / playback settings / management links) is the
+        // last row of the sheet's list: scroll to it, then back.
+        scrollSheet(activity, toEnd = true)
+        val footerTexts = allTexts(activity.window.decorView)
+        assertTrue("song text edit (R2-03, +title #24)", footerTexts.any { it == "曲名・歌詞・プロンプトを編集" })
+        assertTrue("delete song link (#25)", footerTexts.any { it == "この曲を削除" })
+        assertTrue("crossfade setting (#8)", footerTexts.any { it == "クロスフェード" })
+        assertTrue("unbundle link shortened (W6)", footerTexts.any { it == "バージョンを外す" })
+        assertTrue(
+            "old long unbundle link gone (W6)",
+            footerTexts.none { it.contains("入れるへ戻す") },
+        )
+        scrollSheet(activity, toEnd = false)
         // The queue segment shows the (empty, in tests) queue state.
         val queueSeg = findText(activity.window.decorView, "つぎ")
         assertTrue("queue segment exists", queueSeg != null)
@@ -390,18 +427,35 @@ class ScreenScreenshotTest {
             override fun onCopyText(label: String, text: String) {}
             override fun onAuditionPending(item: PendingItem) {}
         }
-        val shown = Screens.shelf(
-            ctx, snap, ShelfFilter.RECENT,
-            permissionAsked = true, hasPermission = true, hideResumeCard = false,
-            onFilter = {}, cb = cb,
+        val actions = object : ShelfActions {
+            override fun onSearchToggle() {}
+            override fun onSearchQuery(query: String) {}
+            override fun onSortTap() {}
+            override fun onFilter(filter: ShelfFilter) {}
+        }
+        fun state(hideResumeCard: Boolean) = ShelfState(
+            snap, ShelfFilter.RECENT,
+            permissionAsked = true, hasPermission = true, hideResumeCard = hideResumeCard,
+            searchOpen = false, searchQuery = "", sort = ShelfSort.NEWEST,
         )
-        assertTrue("resume card shown", allTexts(shown).any { it == "続きから" })
-        val hidden = Screens.shelf(
-            ctx, snap, ShelfFilter.RECENT,
-            permissionAsked = true, hasPermission = true, hideResumeCard = true,
-            onFilter = {}, cb = cb,
+        // The item list is the shelf's content; the views follow from it.
+        assertTrue(
+            "resume row in the item list",
+            ShelfItems.build(state(false)).any { it is ShelfItem.Resume },
         )
-        val hiddenTexts = allTexts(hidden)
+        assertTrue(
+            "resume row dropped from the item list (R1)",
+            ShelfItems.build(state(true)).none { it is ShelfItem.Resume },
+        )
+        // And on screen: lay the list out in a real viewport.
+        val list = ShelfList(ctx, cb, actions)
+        list.update(state(false))
+        layoutNow(list.view)
+        assertTrue("resume card shown", allTexts(list.view).any { it == "続きから" })
+        list.update(state(true))
+        shadowOf(Looper.getMainLooper()).idle()
+        layoutNow(list.view)
+        val hiddenTexts = allTexts(list.view)
         assertTrue("resume card hidden (R1)", hiddenTexts.none { it == "続きから" || it == "続き" })
         assertTrue("song back in the list (R1)", hiddenTexts.any { it == "テスト曲" })
     }
@@ -454,34 +508,40 @@ class ScreenScreenshotTest {
 
     @Test
     fun shelfSearchKeepsCursorPosition() {
-        // OP-07: editing the MIDDLE of a query must be possible. The
-        // rebuild after each keystroke used to force the cursor to the
-        // end of the text; now the host captures the selection and the
-        // replacement field restores it.
+        // OP-07: editing the MIDDLE of a query must be possible. Through
+        // v0.11.0 the shelf was rebuilt per keystroke and the host had to
+        // capture/restore the cursor; the list now only DIFFS its rows, so
+        // the search field is the same View throughout and its focus and
+        // cursor are simply never touched.
         val activity = launch(permissionAsked = true)
         val root = activity.window.decorView
         clickClickable(findText(root, "検索")!!)
-        var field = root.findViewWithTag<android.widget.EditText>("searchfield")
+        val field = root.findViewWithTag<android.widget.EditText>("searchfield")
         assertTrue("search field opens", field != null)
-        field!!.setText("駅前")
+        assertTrue("opening the search focuses the field", field!!.isFocused)
+        field.setText("駅前")
         shadowOf(Looper.getMainLooper()).idle()
-        field = root.findViewWithTag("searchfield")
-        assertTrue("field rebuilt", field != null)
+        assertTrue(
+            "the field is not rebuilt by the results update",
+            root.findViewWithTag<android.widget.EditText>("searchfield") === field,
+        )
         // Put the cursor after the first character and type there —
         // an Editable.replace, which is what a real keystroke does
         // (a programmatic setText would move the cursor itself and
-        // prove nothing about the restore).
-        field!!.requestFocus()
+        // prove nothing).
+        field.requestFocus()
         field.setSelection(1)
         field.text.replace(1, 1, "X")
         shadowOf(Looper.getMainLooper()).idle()
-        val rebuilt = root.findViewWithTag<android.widget.EditText>("searchfield")
-        assertTrue("field rebuilt again", rebuilt != null)
+        val after = root.findViewWithTag<android.widget.EditText>("searchfield")
+        assertTrue("still the same field", after === field)
+        assertTrue("focus kept while typing", field.isFocused)
         assertTrue(
-            "cursor restored mid-text, not forced to end (OP-07): " +
-                "selection=${rebuilt!!.selectionStart}",
-            rebuilt.selectionStart == 2,
+            "cursor stays mid-text, not forced to end (OP-07): " +
+                "selection=${field.selectionStart}",
+            field.selectionStart == 2,
         )
+        assertTrue("the query is what was typed", field.text.toString() == "駅X前")
     }
 
 }

@@ -73,8 +73,14 @@ import com.taigashinohara.amateurmusic.ui.HistoryEntryView
 import com.taigashinohara.amateurmusic.ui.Motion
 import com.taigashinohara.amateurmusic.ui.PlayPauseDrawable
 import com.taigashinohara.amateurmusic.ui.QueueEntryView
+import com.taigashinohara.amateurmusic.ui.InboxList
+import com.taigashinohara.amateurmusic.ui.InboxState
 import com.taigashinohara.amateurmusic.ui.ScreenCallbacks
-import com.taigashinohara.amateurmusic.ui.Screens
+import com.taigashinohara.amateurmusic.ui.SheetList
+import com.taigashinohara.amateurmusic.ui.SheetState
+import com.taigashinohara.amateurmusic.ui.ShelfActions
+import com.taigashinohara.amateurmusic.ui.ShelfList
+import com.taigashinohara.amateurmusic.ui.ShelfState
 import com.taigashinohara.amateurmusic.ui.SheetDragLayout
 import com.taigashinohara.amateurmusic.ui.SheetHost
 import com.taigashinohara.amateurmusic.ui.SpringDriver
@@ -193,16 +199,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      *  many state changes arrive together. */
     private var renderQueued = false
 
-    /** Scroll positions survive rebuilds. [renderedTab] is the tab the
-     *  current content view belongs to (the click handler has already
-     *  switched [tab] when render() runs). */
-    private var renderedTab = 0
-    private val contentScrollY = mutableMapOf<Int, Int>()
-    private var sheetScrollY = 0
-
-    /** The search field's cursor, captured before a rebuild so the
-     *  replacement field restores it instead of forcing the end. */
-    private var searchSelStart = -1
+    /** The three lists live as long as the activity: state changes submit a
+     *  new item list and DiffUtil updates only the rows that differ, so
+     *  scroll positions (per tab and in the sheet), the search field and the
+     *  title collapse persist without any save/restore. */
+    private lateinit var shelfList: ShelfList
+    private lateinit var inboxList: InboxList
+    private lateinit var sheetList: SheetList
 
     /** Search renders are debounced (first keystroke immediate, bursts
      *  coalesce into one trailing render). */
@@ -210,6 +213,40 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private val searchRenderRunnable = Runnable {
         lastSearchRenderMs = android.os.SystemClock.uptimeMillis()
         if (!destroyed) render()
+    }
+
+    private val shelfActions = object : ShelfActions {
+        override fun onSearchToggle() {
+            searchOpen = !searchOpen
+            if (searchOpen) {
+                justOpenedSearch = true
+            } else {
+                searchQuery = ""
+            }
+            render()
+        }
+
+        override fun onSearchQuery(query: String) {
+            // The first keystroke renders at once; a burst of typing
+            // coalesces into one trailing render, not one per character.
+            if (query == searchQuery) return
+            searchQuery = query
+            val now = android.os.SystemClock.uptimeMillis()
+            mainHandler.removeCallbacks(searchRenderRunnable)
+            if (now - lastSearchRenderMs >= SEARCH_DEBOUNCE_MS) {
+                lastSearchRenderMs = now
+                render()
+            } else {
+                mainHandler.postDelayed(searchRenderRunnable, SEARCH_DEBOUNCE_MS)
+            }
+        }
+
+        override fun onSortTap() = showSortDialog()
+
+        override fun onFilter(filter: ShelfFilter) {
+            this@MainActivity.filter = filter
+            render()
+        }
     }
 
     /** The scale the sheet's artwork animates FROM on the next sheet render
@@ -313,6 +350,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             visibility = View.GONE
         }
         root.addView(sheetFrame)
+        shelfList = ShelfList(this, this, shelfActions)
+        inboxList = InboxList(this, this)
+        sheetList = SheetList(this, this)
         setContentView(root)
         // Until the first snapshot lands the content area shows a quiet
         // loading state, not a blank background; render() replaces it.
@@ -745,97 +785,50 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private fun render() {
         val snap = snapshot ?: return
-        // While the user is typing in the search field, the rebuild must
-        // hand focus back to its replacement (see Screens.shelf).
-        val focusedField = contentFrame.findFocus() as? EditText
-        val searchHadFocus = searchOpen && focusedField?.tag == "searchfield"
-        // The cursor goes back where the user's finger left it, not to the end.
-        searchSelStart = if (searchHadFocus) focusedField.selectionStart else -1
-        // Remember where each tab's list was scrolled to BEFORE the rebuild
-        // throws the old ScrollView away (saved under renderedTab: the tab
-        // field has already been switched by the click that caused this render).
-        (contentFrame.getChildAt(0) as? ScrollView)?.let {
-            contentScrollY[renderedTab] = it.scrollY
-        }
-        contentFrame.removeAllViews()
         if (tab != 1 && auditioningPendingId != null) {
             stopAudition()
         }
-        val focusSearchNow = searchHadFocus || justOpenedSearch
+        val focusSearchNow = justOpenedSearch
         justOpenedSearch = false
         val currentSongId = currentVersionId?.let { snap.version(it)?.songId }
-        val view = when (tab) {
-            0 -> Screens.shelf(
-                this, snap, filter,
-                permissionAsked = prefs().getBoolean("permissionAsked", false),
-                hasPermission = hasAudioPermission(),
-                // Hide the 「続きから」 card while searching, while the mini
-                // player is already showing the same song, or on fresh launch
-                // before any playback has occurred.
-                hideResumeCard = searchQuery.isNotBlank() ||
-                    (snap.resume != null && (
-                        snap.resume.songId == loadedSongId ||
-                            snap.resume.songId == currentSongId ||
-                            snap.resume.positionMs <= 0L
-                        )),
-                searchOpen = searchOpen,
-                searchQuery = searchQuery,
-                searchFocus = focusSearchNow,
-                searchSelection = searchSelStart,
-                sort = sort,
-                onSearchToggle = {
-                    searchOpen = !searchOpen
-                    if (searchOpen) {
-                        justOpenedSearch = true
-                    } else {
-                        searchQuery = ""
-                    }
-                    render()
-                },
-                onSearchQuery = { q ->
-                    // The first keystroke renders at once; a burst of typing
-                    // coalesces into one trailing render, not one per character.
-                    if (q != searchQuery) {
-                        searchQuery = q
-                        // Capture the cursor NOW, at the keystroke —
-                        // by the time a debounced render runs, this is
-                        // the position the replacement field must
-                        // restore (render() re-reads it if the field is
-                        // still focused then, which agrees).
-                        (contentFrame.findFocus() as? EditText)?.let { f ->
-                            if (f.tag == "searchfield") searchSelStart = f.selectionStart
-                        }
-                        val now = android.os.SystemClock.uptimeMillis()
-                        mainHandler.removeCallbacks(searchRenderRunnable)
-                        if (now - lastSearchRenderMs >= SEARCH_DEBOUNCE_MS) {
-                            lastSearchRenderMs = now
-                            render()
-                        } else {
-                            mainHandler.postDelayed(searchRenderRunnable, SEARCH_DEBOUNCE_MS)
-                        }
-                    }
-                },
-                onSortTap = { showSortDialog() },
-                onFilter = { filter = it; render() },
-                cb = this,
+        val list = if (tab == 0) {
+            shelfList.update(
+                ShelfState(
+                    snap = snap,
+                    filter = filter,
+                    permissionAsked = prefs().getBoolean("permissionAsked", false),
+                    hasPermission = hasAudioPermission(),
+                    // Hide the 「続きから」 card while searching, while the mini
+                    // player is already showing the same song, or on fresh
+                    // launch before any playback has occurred.
+                    hideResumeCard = searchQuery.isNotBlank() ||
+                        (snap.resume != null && (
+                            snap.resume.songId == loadedSongId ||
+                                snap.resume.songId == currentSongId ||
+                                snap.resume.positionMs <= 0L
+                            )),
+                    searchOpen = searchOpen,
+                    searchQuery = searchQuery,
+                    sort = sort,
+                ),
+                focusSearch = focusSearchNow,
             )
-            else -> Screens.inbox(
-                this, snap, this,
-                auditioningPendingId = auditioningPendingId,
-                isAuditionPlaying = auditionPlayer?.isPlaying == true,
+            shelfList.view
+        } else {
+            inboxList.update(
+                InboxState(
+                    snap = snap,
+                    auditioningPendingId = auditioningPendingId,
+                    isAuditionPlaying = auditionPlayer?.isPlaying == true,
+                ),
             )
+            inboxList.view
         }
-        contentFrame.addView(view)
-        renderedTab = tab
-        // Restore this tab's scroll position into the new list — twice on
-        // purpose: immediately, and posted (the first layout of a fresh view
-        // clamps an early scrollTo to 0).
-        val restoreY = contentScrollY[tab] ?: 0
-        if (restoreY > 0) {
-            (view as? ScrollView)?.let { sv ->
-                sv.scrollTo(0, restoreY)
-                sv.post { sv.scrollTo(0, restoreY) }
-            }
+        // Switching tabs swaps which list is attached; each keeps its own
+        // scroll position because it is never rebuilt.
+        if (contentFrame.getChildAt(0) !== list || contentFrame.childCount != 1) {
+            contentFrame.removeAllViews()
+            contentFrame.addView(list)
         }
         // Two tabs; the player lives in the mini player's expanded sheet.
         val glyphs = listOf("♫", "⬇")
@@ -858,22 +851,34 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         // When closed, drop the sheet's views too — a GONE frame still
         // holding the last song's sheet would be stale weight (and made
         // the closed state unverifiable in JVM tests).
-        if (sheetOpen) renderSheet(snap) else sheetFrame.removeAllViews()
+        if (sheetOpen) {
+            renderSheet(snap)
+        } else {
+            sheetFrame.removeAllViews()
+            sheetList.clear()
+        }
         updateMiniPlayer(snap)
     }
 
-    /** Builds the expanded player sheet's content for the loaded song. */
+    /** Feeds the expanded player sheet's list for the loaded song. */
     private fun renderSheet(snap: LibrarySnapshot) {
-        // The sheet's own scroll position (lyrics reading, the queue list)
-        // survives rebuilds: a play/pause change must not throw the reader
-        // back to the top.
-        (sheetFrame.getChildAt(0) as? ScrollView)?.let { sheetScrollY = it.scrollY }
-        sheetFrame.removeAllViews()
         val player = activePlayer()
         val positionMs = player?.currentPosition
             ?: (snap.resume?.takeIf { it.versionId == currentVersionId }?.positionMs ?: 0L)
         val current = currentVersionId?.let { snap.version(it) }
         val song = current?.let { snap.song(it.songId) }?.song
+            ?: snap.resume?.let { snap.song(it.songId) }?.song
+        val swv = song?.let { snap.song(it.id) }
+        if (song == null || current == null || swv == null) {
+            // Defensive only: the sheet opens solely while a song is loaded.
+            sheetFrame.removeAllViews()
+            sheetList.clear()
+            return
+        }
+        if (sheetList.view.parent !== sheetFrame) {
+            sheetFrame.removeAllViews()
+            sheetFrame.addView(sheetList.view)
+        }
         // Queue rows: the model order, the player's current index marked. The
         // sub line (version label + duration) tells versions of different
         // songs apart at a glance.
@@ -913,23 +918,27 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 dateLabel = Ui.formatDate(h.playedAtMs),
             )
         }
-        // Timed lyrics: parsed per render; the current line follows the
-        // player's position.
-        val lrcLines = song?.let { cachedLrcFor(it) }
+        // Timed lyrics: the current line follows the player's position.
+        val lrcLines = cachedLrcFor(song)
         val lrcIndex = lrcLines?.let { Lrc.lineIndexAt(it, positionMs) } ?: -1
         val lrcIndexChanged = lrcIndex != lastLrcIndex
         lastLrcIndex = lrcIndex
         val isPlayingNow = player?.isPlaying == true
         sheetPlayShowingPlaying = isPlayingNow
         val audioManager = getSystemService(android.media.AudioManager::class.java)
-        sheetFrame.addView(
-            Screens.playerSheet(
-                this, snap,
-                currentVersionId = currentVersionId,
+        // The artwork "breathes" with playback as a real transition: the
+        // header (and its artwork, at the new resting scale) is rebuilt when
+        // the play state flips, so the artwork starts at the PREVIOUS
+        // resting scale in the same frame (before any draw) and animates
+        // home — 300ms with a small overshoot (the motion budget is 400ms).
+        val fromScale = artScaleFrom
+        artScaleFrom = null
+        sheetList.update(
+            SheetState(
+                song = song,
+                swv = swv,
+                current = current,
                 isPlaying = isPlayingNow,
-                // The resume position is shown only when it belongs to the
-                // version on screen; another song's position would make a
-                // never-started player look "loaded at 0:05".
                 positionMs = positionMs,
                 sheetTab = sheetTab,
                 sleepLabel = SleepTimer.activeLabel(
@@ -946,46 +955,30 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 volumeMax = audioManager?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0,
                 volumeLevel = audioManager?.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0,
                 crossfadeOn = prefs().getBoolean("crossfade", false),
-                artworkBitmap = currentVersionId?.let { artworkBitmaps.get(it) },
+                artworkBitmap = artworkBitmaps.get(current.id),
                 lrcLines = lrcLines,
                 lrcIndex = lrcIndex,
-                cb = this,
-            )
-        )
-        // Restore the sheet's scroll position (posted after the LRC
-        // follow below is decided: when the sung line changed, ITS
-        // scroll is posted later and wins — following the song is the
-        // newer intent).
-        val sheetScroll = sheetFrame.getChildAt(0) as? ScrollView
-        if (sheetScroll != null && sheetScrollY > 0) {
-            val y = sheetScrollY
-            sheetScroll.scrollTo(0, y)
-            sheetScroll.post { sheetScroll.scrollTo(0, y) }
-        }
-        // The artwork "breathes" with playback as a real transition: the
-        // rebuilt artwork is created at its resting scale, so when the play
-        // state just flipped it starts at the PREVIOUS resting scale in this
-        // same frame (before any draw) and animates home — 300ms with a
-        // small overshoot (the motion budget is 400ms).
-        val fromScale = artScaleFrom
-        artScaleFrom = null
-        if (fromScale != null && Motion.animationsEnabled(this)) {
-            val art = sheetFrame.findViewWithTag<View>("artwork")
-            val targetScale = if (player?.isPlaying == true) 1f else 0.86f
-            if (art != null && fromScale != targetScale) {
-                art.scaleX = fromScale
-                art.scaleY = fromScale
-                art.animate().scaleX(targetScale).scaleY(targetScale)
-                    .setDuration(300)
-                    .setInterpolator(android.view.animation.OvershootInterpolator(0.7f))
-                    .start()
+            ),
+        ) {
+            // The rows are in place now.
+            if (fromScale != null && Motion.animationsEnabled(this)) {
+                val art = sheetFrame.findViewWithTag<View>("artwork")
+                val targetScale = if (player?.isPlaying == true) 1f else 0.86f
+                if (art != null && fromScale != targetScale) {
+                    art.scaleX = fromScale
+                    art.scaleY = fromScale
+                    art.animate().scaleX(targetScale).scaleY(targetScale)
+                        .setDuration(300)
+                        .setInterpolator(android.view.animation.OvershootInterpolator(0.7f))
+                        .start()
+                }
             }
-        }
-        // Keep the sung LRC line in view — but only when the line
-        // actually changed, so the sheet's periodic refresh never fights
-        // the user's own scrolling through the lyrics.
-        if (sheetTab == 0 && lrcLines != null && lrcIndex >= 0 && lrcIndexChanged) {
-            scrollLyricsToLine(lrcIndex)
+            // Keep the sung LRC line in view — but only when the line
+            // actually changed, so the sheet's periodic refresh never fights
+            // the user's own scrolling through the lyrics.
+            if (sheetTab == 0 && lrcLines != null && lrcIndex >= 0 && lrcIndexChanged) {
+                sheetList.scrollToLrc(lrcIndex)
+            }
         }
     }
 
@@ -996,23 +989,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             cachedLrcLines = Lrc.parse(song.lyrics)
         }
         return cachedLrcLines
-    }
-
-    /** Scrolls the sheet so LRC line [index] is visible. The sheet is a
-     *  ScrollView whose single child is the content column; the lyrics box
-     *  is found by tag and the target is the line's top. */
-    private fun scrollLyricsToLine(index: Int) {
-        val box = sheetFrame.findViewWithTag<ViewGroup>("lyricsbox") ?: return
-        val line = box.getChildAt(index) ?: return
-        val scroll = sheetFrame.getChildAt(0) as? ScrollView ?: return
-        // The line's Y inside the scrolled content: walk up the parents.
-        var y = 0
-        var v: View? = line
-        while (v != null && v !== scroll.getChildAt(0)) {
-            y += v.top
-            v = v.parent as? View
-        }
-        scroll.post { scroll.smoothScrollTo(0, (y - Ui.dp(this, 120)).coerceAtLeast(0)) }
     }
 
     /** The sheet's slide driver: one spring for the sheet's whole
@@ -1694,8 +1670,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                         sheetFrame.findViewWithTag<TextView>("sleeptimer")?.text =
                             SleepTimer.activeLabel(System.currentTimeMillis(), sleepDeadlineMs, sleepEndOfTrack)
                     }
-                    // Live LRC synced lyrics auto-follow: update highlight in-place
-                    // and smoothly scroll to the active line whenever it changes.
+                    // Live LRC synced lyrics auto-follow: when the sung line
+                    // changes, the two affected rows are re-bound and the
+                    // list scrolls the new line into view.
                     if (sheetTab == 0) {
                         val snap = snapshot
                         val song = currentVersionId?.let { snap?.version(it) }?.let { snap?.song(it.songId) }?.song
@@ -1704,20 +1681,8 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                             val idx = Lrc.lineIndexAt(lrcLines, c.currentPosition)
                             if (idx != lastLrcIndex) {
                                 lastLrcIndex = idx
-                                val box = sheetFrame.findViewWithTag<ViewGroup>("lyricsbox")
-                                if (box != null) {
-                                    for (i in 0 until box.childCount) {
-                                        val tv = box.getChildAt(i) as? TextView ?: continue
-                                        val active = i == idx
-                                        tv.setTextColor(if (active) Ui.TEXT else Ui.MUTED)
-                                        tv.setTypeface(
-                                            null,
-                                            if (active) android.graphics.Typeface.BOLD
-                                            else android.graphics.Typeface.NORMAL,
-                                        )
-                                    }
-                                    if (idx >= 0) scrollLyricsToLine(idx)
-                                }
+                                sheetList.setLrcIndex(idx)
+                                if (idx >= 0) sheetList.scrollToLrc(idx)
                             }
                         }
                     }
