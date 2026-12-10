@@ -66,6 +66,9 @@ interface ScreenHost {
 
     /** Re-reads the library and adopts it as the new snapshot. */
     fun refresh()
+
+    /** Takes [snap] as the screen's truth and brings the player in line. */
+    fun adoptSnapshot(snap: LibrarySnapshot)
 }
 
 /** The activity-wide services every controller needs. */

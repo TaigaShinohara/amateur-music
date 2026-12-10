@@ -46,6 +46,10 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import com.taigashinohara.amateurmusic.app.AppEnv
+import com.taigashinohara.amateurmusic.app.ArtworkLoader
+import com.taigashinohara.amateurmusic.app.AuditionController
+import com.taigashinohara.amateurmusic.app.ImportController
+import com.taigashinohara.amateurmusic.app.styleDialogButtons
 import com.taigashinohara.amateurmusic.app.ScreenHost
 import com.taigashinohara.amateurmusic.data.ArtworkCache
 import com.taigashinohara.amateurmusic.data.EmbeddedArtwork
@@ -108,19 +112,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private lateinit var library: Library
     private lateinit var env: AppEnv
     private val state get() = env.state
+    private lateinit var importer: ImportController
+    private lateinit var audition: AuditionController
+    private lateinit var artwork: ArtworkLoader
 
     private var lastSleepFiredAtMs = -1L
     private var fallbackSleep: SleepTimerController? = null
 
-    private var lastHasAudioPermission = false
-    /** Lightweight preview player for 「入れる」 cards (never overlaps main player). */
-    private var auditionPlayer: ExoPlayer? = null
-    private var auditioningPendingId: String? = null
-    /** Embedded jacket bitmaps by version id, extracted on the io thread;
-     *  the color tile stays until one lands. Bounded (LRU), decoded at
-     *  display size. */
-    private val artworkBitmaps = ArtworkCache()
-    private val artworkAttempted = mutableSetOf<String>()
     /** Last highlighted LRC line, so the polling loop updates the highlight
      *  and scrolls only when the sung line actually changes. */
     private var lastLrcIndex = -2
@@ -195,6 +193,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         override fun render() = this@MainActivity.render()
         override fun scheduleRender() = this@MainActivity.scheduleRender()
         override fun refresh() = this@MainActivity.refresh()
+        override fun adoptSnapshot(snap: LibrarySnapshot) = this@MainActivity.adoptSnapshot(snap)
     }
 
     private val shelfActions = object : ShelfActions {
@@ -245,44 +244,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      *  path does not stack a second toast on the "file not found" one. */
     private var notFoundVersionId: String? = null
 
-    private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        prefs().edit()
-            .putBoolean("permissionAsked", true)
-            .putBoolean("permissionSystemRequested", true)
-            .apply()
-        lastHasAudioPermission = granted
-        if (granted) scanAndRefresh()
-        refresh()
-    }
-
-    private val openDocumentLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) importPickedAudioUri(uri)
-    }
-
-    /** A download or a media-scanner pass fires onChange many times in a
-     *  row; each used to start a full scan. Bursts collapse into one scan
-     *  that runs once the changes have settled. */
-    private val scanDebounced = Runnable { if (!destroyed) scanAndRefresh() }
-
-    private val mediaObserver = object : ContentObserver(mainHandler) {
-        override fun onChange(selfChange: Boolean) {
-            mainHandler.removeCallbacks(scanDebounced)
-            mainHandler.postDelayed(scanDebounced, SCAN_DEBOUNCE_MS)
-        }
-    }
-
-    private val exportLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
-    ) { uri -> if (uri != null) exportLibraryTo(uri) }
-
-    private val importLibraryLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) confirmImportLibrary(uri) }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Ui.applyTheme(this)
@@ -291,12 +252,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             isAppearanceLightStatusBars = !Ui.isDark()
             isAppearanceLightNavigationBars = !Ui.isDark()
         }
-        lastHasAudioPermission = hasAudioPermission()
         // The process-wide store: the playback service writes to the very
         // same instance (resume, history), so there is one in-memory copy.
         library = Library(LibraryStore.shared(this))
         env = AppEnv(this, library, io, mainHandler)
         env.screen = screenHost
+        importer = ImportController(env)
+        audition = AuditionController(env) { activePlayer() }
+        artwork = ArtworkLoader(env)
         // Rotation recreates the activity; the selected tab / sheet survive
         // through the saved state. The sleep timer does not need it: it
         // lives in the service and is re-read from the session extras when
@@ -396,23 +359,12 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             mainHandler.post { refresh() }
         }
         applyGateActions(gate.ensureConnected())
-        try {
-            contentResolver.registerContentObserver(MediaStoreScanner.audioCollection, true, mediaObserver)
-        } catch (_: Exception) {
-            // Observer is a nicety; the on-start scan still runs.
-        }
-        scanAndRefresh()
+        importer.start()
     }
 
     override fun onResume() {
         super.onResume()
-        val nowGranted = hasAudioPermission()
-        if (nowGranted && !lastHasAudioPermission) {
-            lastHasAudioPermission = true
-            scanAndRefresh()
-        } else {
-            lastHasAudioPermission = nowGranted
-        }
+        importer.onResume()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -432,17 +384,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         sheetDriver?.cancel()
         contentPadAnimator?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
-        try {
-            contentResolver.unregisterContentObserver(mediaObserver)
-        } catch (_: Exception) {
-        }
+        importer.stop()
         controllerFuture?.let { MediaController.releaseFuture(it) }
         // The fallback player is owned by this activity: closing the
         // screen ends its playback (the session player is unaffected).
         localPlayer?.release()
         localPlayer = null
-        auditionPlayer?.release()
-        auditionPlayer = null
+        audition.release()
         io.shutdown()
         playIo.shutdown()
         super.onDestroy()
@@ -500,17 +448,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             })
             start()
         }
-    }
-
-    /** Dialog buttons in the app palette: red confirm, gray cancel/neutral.
-     *  DR-02: the confirm label uses the deeper text-red for contrast. */
-    private fun android.app.AlertDialog.styleDialogButtons() {
-        getButton(android.app.AlertDialog.BUTTON_POSITIVE)?.apply {
-            setTextColor(Ui.ACCENT_TEXT)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-        }
-        getButton(android.app.AlertDialog.BUTTON_NEGATIVE)?.setTextColor(Ui.MUTED)
-        getButton(android.app.AlertDialog.BUTTON_NEUTRAL)?.setTextColor(Ui.ACCENT_TEXT)
     }
 
     // ---------- rendering ----------
@@ -709,7 +646,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         miniPlayer.removeAllViews()
         // The embedded jacket replaces the color tile here too, once
         // extraction has landed it in the cache.
-        val miniBitmap = version?.let { artworkBitmaps.get(it.id) }
+        val miniBitmap = version?.let { artwork.bitmap(it.id) }
         if (miniBitmap != null) {
             miniPlayer.addView(android.widget.ImageView(this).apply {
                 setImageBitmap(miniBitmap)
@@ -769,8 +706,8 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     private fun render() {
         val snap = state.snapshot ?: return
-        if (state.tab != 1 && auditioningPendingId != null) {
-            stopAudition()
+        if (state.tab != 1 && audition.pendingId != null) {
+            audition.stop()
         }
         val focusSearchNow = state.justOpenedSearch
         state.justOpenedSearch = false
@@ -781,7 +718,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     snap = snap,
                     filter = state.filter,
                     permissionAsked = prefs().getBoolean("permissionAsked", false),
-                    hasPermission = hasAudioPermission(),
+                    hasPermission = importer.hasAudioPermission(),
                     // Hide the 「続きから」 card while searching, while the mini
                     // player is already showing the same song, or on fresh
                     // launch before any playback has occurred.
@@ -802,8 +739,8 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             inboxList.update(
                 InboxState(
                     snap = snap,
-                    auditioningPendingId = auditioningPendingId,
-                    isAuditionPlaying = auditionPlayer?.isPlaying == true,
+                    auditioningPendingId = audition.pendingId,
+                    isAuditionPlaying = audition.isPlaying,
                 ),
             )
             inboxList.view
@@ -939,7 +876,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 volumeMax = audioManager?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0,
                 volumeLevel = audioManager?.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0,
                 crossfadeOn = prefs().getBoolean("crossfade", false),
-                artworkBitmap = artworkBitmaps.get(current.id),
+                artworkBitmap = artwork.bitmap(current.id),
                 lrcLines = lrcLines,
                 lrcIndex = lrcIndex,
             ),
@@ -1072,44 +1009,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         driver.spring.velocity = initialVelocity
         driver.retarget(sheetHeightPx())
     }
-
-    // ---------- import ----------
-
-    private fun scanAndRefresh() {
-        if (!hasAudioPermission()) {
-            refresh()
-            return
-        }
-        io.execute {
-            val scan = MediaStoreScanner.scan(this)
-            // Housekeeping only after a scan that actually succeeded: an
-            // empty list from a failed query must never read as "all the
-            // files are gone". Vanished files are dropped (or re-pointed
-            // at a same-named scanned file) BEFORE importing, so a restore
-            // onto a new device keeps lyrics/stars instead of duplicating.
-            if (scan.complete) {
-                val plan = library.planScanCleanup(scan.files) { uri ->
-                    MediaStoreScanner.probe(this, uri)
-                }
-                library.applyScanCleanup(plan)
-            }
-            if (scan.files.isNotEmpty()) library.importScanned(scan.files)
-            // Once real songs exist, the first-run samples retire.
-            library.retireSamplesIfRealSongsExist()
-            val snap = library.snapshot()
-            mainHandler.post { adoptSnapshot(snap) }
-        }
-    }
-
-    private fun audioPermission(): String =
-        if (Build.VERSION.SDK_INT >= 33) {
-            Manifest.permission.READ_MEDIA_AUDIO
-        } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
-        }
-
-    private fun hasAudioPermission(): Boolean =
-        ContextCompat.checkSelfPermission(this, audioPermission()) == PackageManager.PERMISSION_GRANTED
 
     // ---------- playback ----------
 
@@ -1380,7 +1279,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                             )
                         }
                     }
-                    ensureArtwork(version.id)
+                    artwork.ensure(version.id)
                 }
             }
             syncQueueFromPlayer()
@@ -1436,7 +1335,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
      * play() or ends in a visible error.
      */
     private fun requestPlaySong(songId: String) {
-        stopAudition()
+        audition.stop()
         val snap = state.snapshot ?: return
         val version = chosenVersion(snap, songId)
         version?.let { state.currentVersionId = it.id }
@@ -1454,7 +1353,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         if (version != null) {
             // The jacket lands when it lands; the sheet / mini player
             // swap it in on arrival (ensureArtwork re-renders).
-            ensureArtwork(version.id)
+            artwork.ensure(version.id)
             // The existence check, in parallel: a file deleted/moved
             // after import must still be reported honestly — but as a
             // follow-up, not a gate. If the player has already taken
@@ -1699,28 +1598,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         return MediaItems.build(snap, versionId, EmbeddedArtwork.uri(this, versionId))
     }
 
-    /**
-     * Extracts the embedded jacket for [versionId] on the io thread
-     * (once per version per activity) and re-renders when one lands, so
-     * the sheet / mini player swap the color tile for the real picture.
-     */
-    private fun ensureArtwork(versionId: String) {
-        if (artworkBitmaps.get(versionId) != null || versionId in artworkAttempted) return
-        artworkAttempted += versionId
-        val version = state.snapshot?.version(versionId) ?: return
-        io.execute {
-            val bmp = EmbeddedArtwork.bitmap(
-                EmbeddedArtwork.extract(this, versionId, version.uri)
-            )
-            if (bmp != null) {
-                mainHandler.post {
-                    artworkBitmaps.put(versionId, bmp)
-                    if (!destroyed) scheduleRender()
-                }
-            }
-        }
-    }
-
     override fun onPlaySong(songId: String) {
         // Play in place: the tapped song starts where the user is (shelf /
         // inbox) and the mini player appears with it; tapping the mini player
@@ -1737,7 +1614,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onTogglePlayPause() {
-        stopAudition()
+        audition.stop()
         val c = activePlayer()
         if (c != null && c.mediaItemCount > 0) {
             if (c.isPlaying) {
@@ -1865,7 +1742,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onQueueJump(index: Int) {
-        stopAudition()
+        audition.stop()
         val p = activePlayer() ?: return
         if (index !in 0 until p.mediaItemCount) return
         p.seekTo(index, 0L)
@@ -1986,7 +1863,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     "（安全のため、実ファイルの削除は行いません）"
             )
             .setPositiveButton("破棄する") { _, _ ->
-                if (auditioningPendingId == item.id) stopAudition()
+                if (audition.pendingId == item.id) audition.stop()
                 io.execute {
                     library.discardPending(item.id)
                     mainHandler.post { if (!destroyed) refresh() }
@@ -2095,272 +1972,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         // The label follows the session extras the service publishes back.
     }
 
-    // ---------- permission / onboarding ----------
+    override fun onPermissionAllow() = importer.onPermissionAllow()
 
-    override fun onPermissionAllow() {
-        val systemRequested = prefs().getBoolean("permissionSystemRequested", false)
-        if (!systemRequested || shouldShowRequestPermissionRationale(audioPermission())) {
-            permissionLauncher.launch(audioPermission())
-        } else {
-            showPermissionSettingsGuidanceDialog()
-        }
-    }
+    override fun onPermissionLater() = importer.onPermissionLater()
 
-    override fun onPermissionLater() {
-        prefs().edit().putBoolean("permissionAsked", true).apply()
-        render()
-    }
-
-    private fun showPermissionSettingsGuidanceDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("取り込みの許可")
-            .setMessage("取り込みの許可は端末の設定から有効にできます。「設定を開く」からアプリの許可を開いてください。")
-            .setPositiveButton("設定を開く") { _, _ ->
-                try {
-                    startActivity(
-                        Intent(
-                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.parse("package:$packageName"),
-                        )
-                    )
-                } catch (_: Exception) {
-                    // Settings deep link unavailable; the shelf row remains.
-                }
-            }
-            .setNegativeButton("やめる", null)
-            .show().apply { styleDialogButtons() }
-    }
-
-    /** Gear on the shelf: shows privacy note, permission status/recovery,
-     *  manual file import (ACTION_OPEN_DOCUMENT), and ignored-song recovery. */
-    override fun onPermissionSettings() {
-        io.execute {
-            val ignored = library.ignoredCount()
-            mainHandler.post {
-                if (destroyed) return@post
-                val granted = hasAudioPermission()
-                val box = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(
-                        Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 12),
-                        Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 4),
-                    )
-                }
-                val statusText = if (granted) {
-                    "自動取り込みは有効です（Download / Recordings / Music）"
-                } else {
-                    "自動取り込みは止まっています"
-                }
-                box.addView(Ui.text(this, statusText, Ui.TYPE_SUB, Ui.TEXT, bold = true))
-                box.addView(Ui.text(this, "端末内のみ保存・外部送信なし", Ui.TYPE_CAPTION, Ui.MUTED).apply {
-                    setPadding(0, Ui.dp(this@MainActivity, 4), 0, Ui.dp(this@MainActivity, 14))
-                })
-                var dialogRef: AlertDialog? = null
-                if (!granted) {
-                    box.addView(Ui.primaryButton(this, "自動取り込みを許可する") {
-                        dialogRef?.dismiss()
-                        onPermissionAllow()
-                    }, LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { bottomMargin = Ui.dp(this@MainActivity, 10) })
-                }
-                box.addView(Ui.secondaryButton(this, "ファイルを選んで追加") {
-                    dialogRef?.dismiss()
-                    try {
-                        openDocumentLauncher.launch(arrayOf("audio/*"))
-                    } catch (_: Exception) {
-                        Toast.makeText(this, "ファイル選択画面を開けませんでした", Toast.LENGTH_SHORT).show()
-                    }
-                }, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = Ui.dp(this@MainActivity, 10) })
-                box.addView(Ui.secondaryButton(this, "ライブラリを書き出す（バックアップ）") {
-                    dialogRef?.dismiss()
-                    try {
-                        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.JAPAN)
-                            .format(java.util.Date())
-                        exportLauncher.launch("amateur-library-$stamp.json")
-                    } catch (_: Exception) {
-                        Toast.makeText(this, "保存先の選択画面を開けませんでした", Toast.LENGTH_SHORT).show()
-                    }
-                }, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = Ui.dp(this@MainActivity, 10) })
-                box.addView(Ui.secondaryButton(this, "ライブラリを読み込む（置き換え）") {
-                    dialogRef?.dismiss()
-                    try {
-                        importLibraryLauncher.launch(
-                            arrayOf("application/json", "text/plain", "application/octet-stream"),
-                        )
-                    } catch (_: Exception) {
-                        Toast.makeText(this, "ファイル選択画面を開けませんでした", Toast.LENGTH_SHORT).show()
-                    }
-                }, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = Ui.dp(this@MainActivity, 10) })
-                if (ignored > 0) {
-                    box.addView(Ui.secondaryButton(this, "削除・破棄した曲を再取り込み（${ignored}件）") {
-                        dialogRef?.dismiss()
-                        io.execute {
-                            val cleared = library.clearIgnored()
-                            mainHandler.post {
-                                if (!destroyed) {
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        "${cleared}件の再取り込みを有効にしました",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                    scanAndRefresh()
-                                }
-                            }
-                        }
-                    }, LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ))
-                }
-                dialogRef = AlertDialog.Builder(this)
-                    .setTitle("取り込みの設定")
-                    .setView(box)
-                    .setNegativeButton("閉じる", null)
-                    .show().apply { styleDialogButtons() }
-            }
-        }
-    }
-
-    // ---------- library backup file (書き出し / 読み込み) ----------
-
-    /** Writes the whole library (songs, lyrics, prompts, stars, versions,
-     *  resume, history) as one JSON file the user chose. Audio files are
-     *  not included — only references to them. */
-    private fun exportLibraryTo(uri: Uri) {
-        io.execute {
-            val ok = try {
-                val text = library.exportJson()
-                contentResolver.openOutputStream(uri, "wt")?.use {
-                    it.write(text.toByteArray(Charsets.UTF_8))
-                } != null
-            } catch (e: Exception) {
-                Log.w(TAG, "library export failed", e)
-                false
-            }
-            mainHandler.post {
-                if (destroyed) return@post
-                Toast.makeText(
-                    this,
-                    if (ok) "ライブラリを書き出しました" else "書き出せませんでした",
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-        }
-    }
-
-    private fun confirmImportLibrary(uri: Uri) {
-        AlertDialog.Builder(this)
-            .setTitle("ライブラリを読み込みますか？")
-            .setMessage(
-                "いまの棚（曲・歌詞・プロンプト・★・続き）を、選んだファイルの内容に置き換えます。\n" +
-                    "置き換え前の内容はアプリ内に1つだけ控えを残します。"
-            )
-            .setPositiveButton("読み込む") { _, _ -> importLibraryFrom(uri) }
-            .setNegativeButton("やめる", null)
-            .show().apply { styleDialogButtons() }
-    }
-
-    private fun importLibraryFrom(uri: Uri) {
-        io.execute {
-            val ok = try {
-                val text = contentResolver.openInputStream(uri)?.use {
-                    it.readBytes().toString(Charsets.UTF_8)
-                }
-                text != null && library.importJson(text)
-            } catch (e: Exception) {
-                Log.w(TAG, "library import failed", e)
-                false
-            }
-            mainHandler.post {
-                if (destroyed) return@post
-                Toast.makeText(
-                    this,
-                    if (ok) "ライブラリを読み込みました" else "読み込めませんでした（ライブラリのファイルではありません）",
-                    Toast.LENGTH_LONG,
-                ).show()
-                if (ok) refresh()
-            }
-        }
-    }
-
-    private fun importPickedAudioUri(uri: Uri) {
-        io.execute {
-            val fileName = queryDisplayName(uri) ?: "imported_${System.currentTimeMillis()}.mp3"
-            var resolvedUri = uri.toString()
-            val persisted = try {
-                contentResolver.takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
-                true
-            } catch (_: Exception) {
-                false
-            }
-            if (!persisted) {
-                // Fallback: copy into app-private storage so playback stays
-                // valid even after the temporary SAF grant expires.
-                try {
-                    val dir = File(filesDir, "imported").apply { mkdirs() }
-                    val safeName = fileName.replace(Regex("[^A-Za-z0-9._\\-\\p{L}]"), "_")
-                    val dest = File(dir, "${UUID.randomUUID()}_$safeName")
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        dest.outputStream().use { output -> input.copyTo(output) }
-                    }
-                    if (dest.exists() && dest.length() > 0L) {
-                        resolvedUri = Uri.fromFile(dest).toString()
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to copy picked audio file", e)
-                }
-            }
-            val durationMs = extractDurationMs(Uri.parse(resolvedUri))
-            val scanned = ScannedFile(
-                uri = resolvedUri,
-                fileName = fileName,
-                titleMeta = null,
-                durationMs = durationMs,
-                dateMs = System.currentTimeMillis(),
-            )
-            val result = library.importScanned(listOf(scanned))
-            library.retireSamplesIfRealSongsExist()
-            mainHandler.post {
-                if (!destroyed) {
-                    val msg = if (result.addedSongs + result.addedVersions + result.addedPending > 0) {
-                        "「$fileName」を取り込みました"
-                    } else {
-                        "「$fileName」はすでに取り込まれています"
-                    }
-                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
-                    refresh()
-                }
-            }
-        }
-    }
-
-    private fun queryDisplayName(uri: Uri): String? = try {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0) else null
-        }
-    } catch (_: Exception) {
-        null
-    }
-
-    private fun extractDurationMs(uri: Uri): Long {
-        val mmr = MediaMetadataRetriever()
-        return try {
-            mmr.setDataSource(this, uri)
-            mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-        } catch (_: Exception) {
-            0L
-        } finally {
-            try { mmr.release() } catch (_: Exception) {}
-        }
-    }
+    override fun onPermissionSettings() = importer.onPermissionSettings()
 
     // ---------- unbundle / song text (R2-01 / R2-03) ----------
 
@@ -2473,7 +2089,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     override fun onResolvePending(item: PendingItem, targetSongId: String?) {
-        if (auditioningPendingId == item.id) stopAudition()
+        if (audition.pendingId == item.id) audition.stop()
         io.execute {
             library.resolvePending(item.id, targetSongId)
             // Resolving a real file can be the moment the first real song
@@ -2489,76 +2105,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         Toast.makeText(this, "${label}をコピーしました", Toast.LENGTH_SHORT).show()
     }
 
-    override fun onAuditionPending(item: PendingItem) {
-        val existing = auditionPlayer
-        if (auditioningPendingId == item.id && existing != null) {
-            if (existing.isPlaying) {
-                existing.pause()
-            } else {
-                activePlayer()?.takeIf { it.isPlaying }?.pause()
-                if (existing.playbackState == Player.STATE_ENDED) {
-                    existing.seekTo(0L)
-                }
-                existing.play()
-            }
-            render()
-            return
-        }
-        activePlayer()?.takeIf { it.isPlaying }?.pause()
-        try {
-            val player = existing ?: ExoPlayer.Builder(this)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(C.USAGE_MEDIA)
-                        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                        .build(),
-                    /* handleAudioFocus = */ true,
-                )
-                .build().also { p ->
-                    p.addListener(object : Player.Listener {
-                        override fun onIsPlayingChanged(isPlaying: Boolean) {
-                            if (!destroyed) scheduleRender()
-                        }
-
-                        override fun onPlaybackStateChanged(playbackState: Int) {
-                            if (playbackState == Player.STATE_ENDED) {
-                                auditioningPendingId = null
-                                if (!destroyed) scheduleRender()
-                            }
-                        }
-
-                        override fun onPlayerError(error: PlaybackException) {
-                            auditioningPendingId = null
-                            if (!destroyed) {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "このファイルは試聴できませんでした",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
-                                scheduleRender()
-                            }
-                        }
-                    })
-                    auditionPlayer = p
-                }
-            auditioningPendingId = item.id
-            player.setMediaItem(MediaItem.fromUri(item.uri))
-            player.prepare()
-            player.play()
-            render()
-        } catch (_: Exception) {
-            auditioningPendingId = null
-            Toast.makeText(this, "試聴を開始できませんでした", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun stopAudition() {
-        auditioningPendingId = null
-        auditionPlayer?.let {
-            it.stop()
-            it.clearMediaItems()
-        }
-    }
+    override fun onAuditionPending(item: PendingItem) = audition.toggle(item)
 
     companion object {
         /** Log tag for connection diagnostics: every connection failure lands
@@ -2590,7 +2137,5 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
          *  one trailing rebuild. */
         const val SEARCH_DEBOUNCE_MS = 120L
 
-        /** MediaStore change bursts settle for this long before one scan. */
-        const val SCAN_DEBOUNCE_MS = 1_500L
     }
 }
