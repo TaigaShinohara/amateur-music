@@ -45,6 +45,7 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
+import com.taigashinohara.amateurmusic.app.AppChrome
 import com.taigashinohara.amateurmusic.app.AppEnv
 import com.taigashinohara.amateurmusic.app.ArtworkLoader
 import com.taigashinohara.amateurmusic.app.AuditionController
@@ -119,22 +120,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private lateinit var importer: ImportController
     private lateinit var audition: AuditionController
     private lateinit var artwork: ArtworkLoader
-
-
-
-    // System-bar insets, captured by the window-insets listener and used
-    // to keep every bar (tab bar / mini player / content) clear of the
-    // status bar and the gesture area.
-    private var topInset = 0
-    private var bottomInset = 0
-
-    private lateinit var contentFrame: FrameLayout
-    private lateinit var tabBar: FrameLayout
-    private lateinit var miniPlayer: LinearLayout
     private lateinit var sheet: SheetController
-    private var miniPlayView: ImageView? = null
-    private var miniPlayShowingPlaying: Boolean? = null
-    private var miniVisible = false
+    private lateinit var chrome: AppChrome
+
+
+
 
     /** Render coalescing: at most one queued full render per frame, however
      *  many state changes arrive together. */
@@ -168,13 +158,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         override fun onTrackChanged() = sheet.onTrackChanged()
 
         override fun onPollTick(player: Player?) {
-            val playing = player?.isPlaying == true
-            if (player != null && miniPlayView != null && playing != miniPlayShowingPlaying) {
-                miniPlayShowingPlaying = playing
-                miniPlayView?.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
-                miniPlayView?.contentDescription = if (playing) "一時停止" else "再生"
-            }
-            if (player != null) sheet.syncWithPlayer(player, playing)
+            if (player == null) return
+            val playing = player.isPlaying
+            chrome.syncPlayGlyph(player, playing)
+            sheet.syncWithPlayer(player, playing)
         }
     }
 
@@ -237,6 +224,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         queueCtl = QueueController(env, playback, audition)
         playback.queue = queueCtl
         sheet = SheetController(env, playback, artwork, this)
+        chrome = AppChrome(env, playback, artwork) { sheet.open() }
         actions = SongActions(env, playback, queueCtl, audition)
         // Rotation recreates the activity; the selected tab / sheet survive
         // through the saved state. The sleep timer does not need it: it
@@ -253,16 +241,9 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         state.playbackSpeed = prefs().getFloat("speed", 1.0f)
 
         val root = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
-        contentFrame = FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-        }
-        root.addView(contentFrame)
-        miniPlayer = buildMiniPlayer()
-        root.addView(miniPlayer)
-        tabBar = buildTabBar()
-        root.addView(tabBar)
+        root.addView(chrome.contentFrame)
+        root.addView(chrome.miniPlayer)
+        root.addView(chrome.tabBar)
         // The expanded player sheet is the topmost layer: it covers the
         // tabs and the mini player while open (Apple Music style) and
         // supports smooth vertical drag-to-dismiss.
@@ -270,23 +251,8 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         shelfList = ShelfList(this, this, shelfActions)
         inboxList = InboxList(this, this)
         setContentView(root)
-        // Until the first snapshot lands the content area shows a quiet
-        // loading state, not a blank background; render() replaces it.
-        val loading = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-        }
-        loading.addView(android.widget.ProgressBar(this).apply {
-            isIndeterminate = true
-        })
-        loading.addView(Ui.text(this, "読み込み中", Ui.TYPE_CAPTION, Ui.MUTED).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, Ui.dp(this@MainActivity, 10), 0, 0)
-        })
-        contentFrame.addView(loading)
+        // render() replaces the loading state once the first snapshot lands.
+        chrome.showLoading()
         // Back closes the sheet before it leaves the app.
         onBackPressedDispatcher.addCallback(
             this,
@@ -301,25 +267,12 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                 }
             },
         )
-        // Edge-to-edge: the tab bar grows by the bottom inset and lifts its
-        // labels clear of the gesture area, the mini player floats above it,
-        // and the content area ends above both (see applyContentPadding).
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            topInset = bars.top
-            bottomInset = bars.bottom
-            tabBar.layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, TAB_BAR_DP) + bottomInset,
-            ).apply { gravity = Gravity.BOTTOM }
-            (tabBar.getChildAt(1) as? View)?.setPadding(0, 0, 0, bottomInset)
-            (miniPlayer.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-                lp.bottomMargin = Ui.dp(this, TAB_BAR_DP + MINI_GAP_DP) + bottomInset
-                miniPlayer.layoutParams = lp
-            }
+            chrome.applyInsets(bars.top, bars.bottom)
             // The sheet is full-screen: its own content keeps clear of
             // the status bar and the gesture area instead.
-            sheet.frame.setPadding(0, bars.top, 0, bars.bottom)
-            applyContentPadding()
+            sheet.applyInsets(bars.top, bars.bottom)
             insets
         }
 
@@ -349,7 +302,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         // loop running forever against a detached view hierarchy.
         env.destroyed = true
         sheet.cancelAnimation()
-        contentPadAnimator?.cancel()
+        chrome.cancelAnimations()
         mainHandler.removeCallbacksAndMessages(null)
         importer.stop()
         playback.release()
@@ -359,96 +312,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     private fun prefs() = getSharedPreferences("amateur", Context.MODE_PRIVATE)
-
-    /**
-     * The content area always ends above the tab bar — and above the mini
-     * player while it is shown — so no content can slide underneath a bar.
-     * Per-screen bottom padding is just breathing room.
-     */
-    /** The content's resting bottom padding for the current bar state. */
-    private fun contentBottomTarget(): Int =
-        Ui.dp(this, TAB_BAR_DP) + bottomInset +
-            if (miniVisible) Ui.dp(this, MINI_HEIGHT_DP + MINI_GAP_DP) else 0
-
-    private fun applyContentPadding() {
-        // An instant change (insets arriving, reduced motion) cancels
-        // any padding animation in flight and lands on the target.
-        contentPadAnimator?.cancel()
-        contentPadAnimator = null
-        contentPadBottom = contentBottomTarget()
-        contentFrame.setPadding(0, topInset, 0, contentPadBottom)
-    }
-
-    /**
-     * The mini player's arrival moves the content padding with the bar over
-     * BASE_MS (an instant resize made the shelf jump when a song starts); a
-     * flip mid-animation restarts from the padding as it currently stands.
-     */
-    private fun animateContentPadding() {
-        if (!Motion.animationsEnabled(this)) {
-            applyContentPadding()
-            return
-        }
-        val from = if (contentPadBottom >= 0) contentPadBottom else contentBottomTarget()
-        val to = contentBottomTarget()
-        contentPadAnimator?.cancel()
-        if (from == to) {
-            applyContentPadding()
-            return
-        }
-        contentPadAnimator = android.animation.ValueAnimator.ofInt(from, to).apply {
-            duration = Motion.BASE_MS
-            interpolator = android.view.animation.DecelerateInterpolator()
-            addUpdateListener { anim ->
-                contentPadBottom = anim.animatedValue as Int
-                contentFrame.setPadding(0, topInset, 0, contentPadBottom)
-            }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: android.animation.Animator) {
-                    contentPadAnimator = null
-                }
-            })
-            start()
-        }
-    }
-
-    // ---------- rendering ----------
-
-    /** Apple Music–style tab bar: translucent surface, hairline on top, red selection. */
-    private fun buildTabBar(): FrameLayout {
-        val container = FrameLayout(this).apply {
-            setBackgroundColor(Ui.TAB_BAR_BG)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, TAB_BAR_DP),
-            ).apply { gravity = Gravity.BOTTOM }
-        }
-        val hairline = View(this).apply {
-            setBackgroundColor(Ui.HAIRLINE)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 1),
-            ).apply { gravity = Gravity.TOP }
-        }
-        container.addView(hairline)
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-        }
-        listOf("棚", "入れる").forEachIndexed { i, label ->
-            val tv = Ui.text(this, label, Ui.TYPE_MICRO, Ui.MUTED, bold = false).apply {
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-                setOnClickListener { state.tab = i; render() }
-            }
-            Motion.pressable(tv, 0)
-            tv.tag = "tab-$i"
-            bar.addView(tv)
-        }
-        container.addView(bar)
-        return container
-    }
 
     fun refresh() {
         io.execute {
@@ -493,148 +356,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
     }
 
-    /**
-     * Mini player: the bar floating just above the tab bar — small artwork,
-     * title, play/pause; tap opens the expanded player sheet. Shown whenever
-     * something is loaded, except while the sheet itself is open.
-     * Plain Views have no real background blur, so the surface is a
-     * near-opaque tint with a hairline edge (same as the tab bar).
-     */
-    private fun buildMiniPlayer(): LinearLayout {
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = Ui.dp(this@MainActivity, Ui.RADIUS_TILE).toFloat()
-                setColor(Ui.MINI_BG)
-                setStroke(1, Ui.HAIRLINE)
-            }
-            elevation = Ui.dp(this@MainActivity, 8).toFloat()
-            setPadding(
-                Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 8),
-                Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 8),
-            )
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, MINI_HEIGHT_DP),
-            ).apply {
-                gravity = Gravity.BOTTOM
-                leftMargin = Ui.dp(this@MainActivity, 10)
-                rightMargin = Ui.dp(this@MainActivity, 10)
-                // Tab bar + gap (+ the gesture inset, added by the
-                // window-insets listener when it arrives).
-                bottomMargin = Ui.dp(this@MainActivity, TAB_BAR_DP + MINI_GAP_DP)
-            }
-            tag = "miniplayer"
-            visibility = View.GONE
-            setOnClickListener { sheet.open() }
-        }
-        // The bar itself answers the press: it is the sheet's door.
-        Motion.pressable(bar, Ui.RADIUS_TILE)
-        return bar
-    }
-
-    private fun updateMiniPlayer(snap: LibrarySnapshot) {
-        val version = state.currentVersionId?.let { snap.version(it) }
-        val song = version?.let { snap.song(it.songId) }?.song
-        val shouldShow = !state.sheetOpen && song != null
-        // Visibility flips are animated (the bar slides up from below the tab
-        // bar while the content padding travels with it); a flip back
-        // mid-animation reverses from the current position.
-        if (shouldShow != miniVisible) {
-            miniVisible = shouldShow
-            val travel = Ui.dp(this, MINI_HEIGHT_DP + MINI_GAP_DP).toFloat()
-            if (Motion.animationsEnabled(this)) {
-                if (shouldShow) {
-                    miniPlayer.visibility = View.VISIBLE
-                    if (miniPlayer.translationY == 0f) {
-                        miniPlayer.translationY = travel
-                        miniPlayer.alpha = 0f
-                    }
-                    miniPlayer.animate().translationY(0f).alpha(1f)
-                        .setDuration(Motion.BASE_MS)
-                        .setInterpolator(android.view.animation.DecelerateInterpolator())
-                        .start()
-                } else {
-                    miniPlayer.animate().translationY(travel).alpha(0f)
-                        .setDuration(Motion.BASE_MS)
-                        .setInterpolator(android.view.animation.DecelerateInterpolator())
-                        .withEndAction {
-                            if (!miniVisible) miniPlayer.visibility = View.GONE
-                        }
-                        .start()
-                }
-                animateContentPadding()
-            } else {
-                miniPlayer.animate().cancel()
-                miniPlayer.translationY = 0f
-                miniPlayer.alpha = 1f
-                miniPlayer.visibility = if (shouldShow) View.VISIBLE else View.GONE
-                applyContentPadding()
-            }
-        }
-        miniPlayView = null
-        if (song == null) return
-        miniPlayer.removeAllViews()
-        // The embedded jacket replaces the color tile here too, once
-        // extraction has landed it in the cache.
-        val miniBitmap = version?.let { artwork.bitmap(it.id) }
-        if (miniBitmap != null) {
-            miniPlayer.addView(android.widget.ImageView(this).apply {
-                setImageBitmap(miniBitmap)
-                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-                clipToOutline = true
-                outlineProvider = object : android.view.ViewOutlineProvider() {
-                    override fun getOutline(view: View, outline: android.graphics.Outline) {
-                        outline.setRoundRect(
-                            0, 0, view.width, view.height,
-                            Ui.dp(this@MainActivity, Ui.RADIUS_TILE).toFloat(),
-                        )
-                    }
-                }
-                layoutParams = LinearLayout.LayoutParams(
-                    Ui.dp(this@MainActivity, 42), Ui.dp(this@MainActivity, 42),
-                )
-            })
-        } else {
-            miniPlayer.addView(Ui.artwork(this, song.id, 42, Ui.RADIUS_TILE).apply {
-                layoutParams = LinearLayout.LayoutParams(Ui.dp(this@MainActivity, 42), Ui.dp(this@MainActivity, 42))
-            })
-        }
-        val texts = Ui.column(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(Ui.dp(this@MainActivity, 10), 0, Ui.dp(this@MainActivity, 6), 0)
-        }
-        texts.addView(Ui.text(this, song.title, 15f, Ui.TEXT, bold = true).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        val sub = listOf(song.service, Ui.formatDate(song.createdAtMs))
-            .filter { it.isNotEmpty() }.joinToString(" ・ ")
-        texts.addView(Ui.text(this, sub, 12f, Ui.MUTED).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        miniPlayer.addView(texts)
-        val playing = playback.activePlayer()?.isPlaying == true
-        val play = ImageView(this).apply {
-            setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
-            contentDescription = if (playing) "一時停止" else "再生"
-            tag = "miniplaybtn"
-            layoutParams = LinearLayout.LayoutParams(
-                Ui.dp(this@MainActivity, 52), ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            setPadding(
-                Ui.dp(this@MainActivity, 14), Ui.dp(this@MainActivity, 10),
-                Ui.dp(this@MainActivity, 14), Ui.dp(this@MainActivity, 10),
-            )
-            setOnClickListener { onTogglePlayPause() }
-        }
-        Motion.pressable(play, -1)
-        miniPlayView = play
-        miniPlayShowingPlaying = playing
-        miniPlayer.addView(play)
-    }
-
     private fun render() {
         val snap = state.snapshot ?: return
         if (state.tab != 1 && audition.pendingId != null) {
@@ -676,31 +397,10 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             )
             inboxList.view
         }
-        // Switching tabs swaps which list is attached; each keeps its own
-        // scroll position because it is never rebuilt.
-        if (contentFrame.getChildAt(0) !== list || contentFrame.childCount != 1) {
-            contentFrame.removeAllViews()
-            contentFrame.addView(list)
-        }
-        // Two tabs; the player lives in the mini player's expanded sheet.
-        val glyphs = listOf("♫", "⬇")
-        for (i in 0..1) {
-            val tv = tabBar.findViewWithTag<TextView>("tab-$i") ?: continue
-            val active = i == state.tab
-            val dot = if (i == 1 && snap.pending.isNotEmpty()) " ●" else ""
-            // Icon larger than its label, Apple Music tab proportions.
-            val label = glyphs[i] + "\n" + listOf("棚", "入れる")[i] + dot
-            val span = android.text.SpannableString(label)
-            span.setSpan(
-                android.text.style.RelativeSizeSpan(1.7f), 0, glyphs[i].length,
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-            )
-            tv.text = span
-            tv.setTextColor(if (active) Ui.ACCENT else Ui.MUTED)
-            tv.setTypeface(tv.typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-        }
+        chrome.showContent(list)
+        chrome.updateTabs(snap)
         sheet.update(snap)
-        updateMiniPlayer(snap)
+        chrome.updateMiniPlayer(snap)
     }
 
     override fun onPlaySong(songId: String) {
