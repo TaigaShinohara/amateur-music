@@ -248,4 +248,28 @@ class ListVirtualizationTest {
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals("the line that stopped and the line that started", 2, changed)
     }
+
+    @Test
+    fun sheetReopensWhereItWasScrolled() {
+        val list = com.taigashinohara.amateurmusic.ui.SheetList(ctx, cb)
+        val queue = (0 until 300).map { entry(it, current = it == 0) }
+        list.update(sheetState(queue))
+        shadowOf(Looper.getMainLooper()).idle()
+        layoutNow(list.view)
+        list.view.scrollToPosition(120)
+        layoutNow(list.view)
+        val lm = list.view.layoutManager as androidx.recyclerview.widget.LinearLayoutManager
+        val before = lm.findFirstVisibleItemPosition()
+        assertTrue("scrolled away from the top ($before)", before > 50)
+
+        // Close (rows dropped), repeatedly as render() does, then reopen.
+        list.clear()
+        shadowOf(Looper.getMainLooper()).idle()
+        list.clear()
+        shadowOf(Looper.getMainLooper()).idle()
+        list.update(sheetState(queue))
+        shadowOf(Looper.getMainLooper()).idle()
+        layoutNow(list.view)
+        assertEquals("reopened at the same row", before, lm.findFirstVisibleItemPosition())
+    }
 }

@@ -221,16 +221,35 @@ class SheetList(
     /** 再生済み block open? Collapsed again whenever the sheet is closed. */
     private var playedExpanded = false
 
+    /** Where the list was scrolled when the sheet last closed: the first
+     *  visible row and its offset from the top. Re-applied when the next
+     *  opening's rows land. */
+    private var savedScroll: Pair<Int, Int>? = null
+
     fun update(state: SheetState, onCommitted: () -> Unit = {}) {
         Ui.applyTheme(c)
         view.setBackgroundColor(Ui.BG)
         lastState = state
-        adapter.submitList(SheetItems.build(state, playedExpanded), onCommitted)
+        val restore = savedScroll
+        adapter.submitList(SheetItems.build(state, playedExpanded)) {
+            if (restore != null && savedScroll == restore) {
+                savedScroll = null
+                val last = adapter.itemCount - 1
+                layoutManager.scrollToPositionWithOffset(restore.first.coerceIn(0, last), restore.second)
+            }
+            onCommitted()
+        }
     }
 
     /** The sheet closed: drop the rows (a closed sheet holds no stale views)
-     *  and start the next opening collapsed and at the top. */
+     *  and remember where the list was scrolled, so that opening the sheet
+     *  again continues from there. The 再生済み block starts collapsed again. */
     fun clear() {
+        if (adapter.currentList.isNotEmpty()) {
+            val first = layoutManager.findFirstVisibleItemPosition()
+            val top = layoutManager.findViewByPosition(first)?.top
+            if (first >= 0 && top != null) savedScroll = first to (top - view.paddingTop)
+        }
         lastState = null
         playedExpanded = false
         adapter.submitList(emptyList())
