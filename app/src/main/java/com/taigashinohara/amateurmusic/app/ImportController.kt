@@ -57,8 +57,8 @@ class ImportController(private val env: AppEnv) {
     ) { uri -> if (uri != null) confirmImportLibrary(uri) }
 
     /** A download or a media-scanner pass fires onChange many times in a
-     *  row; each used to start a full scan. Bursts collapse into one scan
-     *  that runs once the changes have settled. */
+     *  row; the bursts collapse into one scan that runs once the changes
+     *  have settled. */
     private val scanDebounced = Runnable { if (!env.destroyed) scanAndRefresh() }
 
     private val mediaObserver = object : ContentObserver(env.mainHandler) {

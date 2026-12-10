@@ -92,8 +92,8 @@ class SongActions(
                     "（安全のため、実ファイルの削除は行いません）"
             )
             .setPositiveButton("削除する") { _, _ ->
-                // Only activity song's versions leave the queue (the state.snapshot
-                // that follows drives adoptSnapshot -> purgeStaleQueueItems):
+                // Only this song's versions leave the queue (the snapshot
+                // that follows drives adoptSnapshot -> QueueController.purgeStaleItems):
                 // if it is playing the player moves on to the next entry,
                 // everything else stays queued.
                 env.io.execute {

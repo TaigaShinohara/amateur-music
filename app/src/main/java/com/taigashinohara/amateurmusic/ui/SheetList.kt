@@ -165,7 +165,7 @@ object SheetItems {
         return items
     }
 
-    /** Queue (#13/#14): the current and upcoming tracks first, so 「最近聞いた」
+    /** Queue: the current and upcoming tracks first, so 「最近聞いた」
      *  is reachable without scrolling past played ones; played tracks fold
      *  into a toggleable block. */
     private fun queueItems(state: SheetState, playedExpanded: Boolean, out: MutableList<SheetItem>) {
@@ -330,7 +330,7 @@ class SheetList(
         }
     }
 
-    // ---------- queue (#13/#14) ----------
+    // ---------- queue ----------
 
     private inner class QueueHolder(
         root: LinearLayout,
@@ -421,7 +421,7 @@ class SheetList(
             setOnClickListener { togglePlayed() }
         }
 
-    // ---------- history (#23) ----------
+    // ---------- history ----------
 
     private class HistoryHolder(
         root: LinearLayout,
@@ -497,9 +497,8 @@ class SheetList(
         val artworkBitmap = d.artworkBitmap
         val col = Ui.column(c)
 
-        // Grabber (N1/D3): on a tab screen this pill was a visual lie; on
-        // the actual sheet it is the sheet's own handle — and its tap
-        // target: tapping the grabber row closes the sheet.
+        // Grabber: the sheet's own handle, and a tap target — tapping the
+        // grabber row closes the sheet.
         val grabberRow = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -516,13 +515,12 @@ class SheetList(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { bottomMargin = Ui.dp(c, 8) })
 
-        // Big artwork, Now Playing style (slightly smaller than the old
-        // tab's 264dp — audit N3). It sits slightly larger while playing
-        // and settles smaller when paused (Apple Music behavior);
-        // MainActivity animates the transition, this sets the resting state.
-        // v0.9.0 (#35): when the file carries an embedded jacket, that
-        // real picture replaces the generated color tile here (and in
-        // the media notification, via the MediaItem metadata).
+        // Big artwork, Now Playing style. It sits slightly larger while
+        // playing and settles smaller when paused (Apple Music behavior);
+        // SheetController animates the transition, this sets the resting
+        // state. When the file carries an embedded jacket, that picture
+        // replaces the generated color tile here (and in the media
+        // notification, via the MediaItem metadata).
         val artScale = if (isPlaying) 1f else 0.86f
         val artParams = LinearLayout.LayoutParams(Ui.dp(c, 240), Ui.dp(c, 240)).apply {
             gravity = Gravity.CENTER_HORIZONTAL
@@ -568,11 +566,11 @@ class SheetList(
         })
         header.addView(Ui.text(c, if (song.starred) "★" else "☆", 28f, Ui.ACCENT).apply {
             gravity = Gravity.CENTER
-            // DR-03: the star glyph stays 28sp, its touch target is 48dp.
+            // The star glyph stays 28sp; its touch target is 48dp.
             layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
             Motion.pressable(this, -1)
-            // OP-05: ★ is a decision ("keep this song") — it lands with
-            // the confirm haptic, the sheet's one strong tactile beat.
+            // ★ is a decision ("keep this song"): it lands with the confirm
+            // haptic, the sheet's one strong tactile beat.
             setOnClickListener { v ->
                 Motion.haptic(v, Motion.Haptic.CONFIRM)
                 cb.onToggleStar(song.id)
@@ -617,17 +615,15 @@ class SheetList(
                 setPadding(0, Ui.dp(c, 6), 0, 0)
             })
         }
-        // DR-10: the unbundle link used to sit here, between the version
-        // chips and the scrubber, cutting the play flow in half. It now
-        // lives with the other song-management action (edit) under the
-        // info tabs — see below.
+        // (The unbundle link lives with the other song-management actions in
+        // the footer, not here between the chips and the scrubber, where it
+        // would cut the play flow in half.)
 
         // Thumbless thin scrubber, Apple Music style: strong-gray elapsed
         // fill on a mid-gray track, small gray time labels at both ends.
-        // The labels are created BEFORE the bar: OP-11 — while dragging,
-        // they follow the finger (the seek listener writes them), so the
-        // target time is readable before the finger lifts. (Through
-        // v0.9.0 they only caught up via the 500ms poll, after release.)
+        // The labels are created BEFORE the bar: while dragging they follow
+        // the finger (the seek listener writes them), so the target time is
+        // readable before the finger lifts.
         val elapsedTv = Ui.text(c, Ui.formatDuration(positionMs), 12f, Ui.MUTED).apply {
             tag = "elapsed"
         }
@@ -643,14 +639,14 @@ class SheetList(
             max = (current.durationMs.coerceAtLeast(1)).toInt()
             progress = positionMs.toInt().coerceIn(0, max)
             progressTintList = ColorStateList.valueOf(Ui.SCRUB)
-            // DR-07: track is SCRUB mixed toward BG (Ui.TRACK), not the
-            // near-white HAIRLINE that vanished on the ambient gradient.
+            // The track is SCRUB mixed toward BG (Ui.TRACK): the near-white
+            // HAIRLINE would vanish against the background.
             progressBackgroundTintList = ColorStateList.valueOf(Ui.TRACK)
             thumb = null // no knob — the bar itself is the indicator
             splitTrack = false
             layoutParams = LinearLayout.LayoutParams(
-                // DR-03: the drawn line stays thin and centered; the touch
-                // area is the full 48dp height.
+                // The drawn line stays thin and centered; the touch area is
+                // the full 48dp height.
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 48),
             ).apply { topMargin = Ui.dp(c, 6) }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -682,10 +678,8 @@ class SheetList(
         col.addView(times)
 
         // Transport row, Apple Music spacing: shuffle / prev / big plain
-        // play glyph / next / repeat, dark on the plain background (no
-        // red circle). v0.9.0 (#6/#7): shuffle and repeat join the row —
-        // the gap check's placement, in the sheet, so no screen or tab
-        // is added. On = accent color, off = muted, like every mainstream
+        // play glyph / next / repeat, dark on the plain background (no red
+        // circle). On = accent color, off = muted, like every mainstream
         // player; repeat-one additionally carries its "1".
         val transport = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -701,8 +695,8 @@ class SheetList(
                     if (forward) marginStart = Ui.dp(c, 14) else marginEnd = Ui.dp(c, 14)
                 }
                 setPadding(Ui.dp(c, 9), Ui.dp(c, 9), Ui.dp(c, 9), Ui.dp(c, 9))
-                // OP-04: transport buttons answer the press too — a
-                // round ripple behind the glyph.
+                // Transport buttons answer the press: a round ripple behind
+                // the glyph.
                 Motion.pressable(this, -1)
                 setOnClickListener { onClick() }
             }
@@ -738,10 +732,9 @@ class SheetList(
         ) { cb.onToggleRepeat() })
         col.addView(transport)
 
-        // Utility row (#4/#5): ±10-second seek and the speed cycle,
-        // quiet text buttons under the transport — the gap check's
-        // "シートの運送行の両脇" idea, given its own line so the
-        // transport keeps its five-button symmetry.
+        // Utility row: ±10-second seek and the speed cycle, quiet text
+        // buttons on their own line under the transport so the transport
+        // keeps its five-button symmetry.
         val utility = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -768,9 +761,9 @@ class SheetList(
         utility.addView(utilityButton("+10秒") { cb.onSeekBy(10_000L) })
         col.addView(utility)
 
-        // Volume (#41): the media stream's own slider, Apple Music's
-        // Now Playing has one too. It drives STREAM_MUSIC directly, so
-        // it always agrees with the hardware buttons.
+        // Volume: the media stream's own slider (Apple Music's Now Playing
+        // has one too). It drives STREAM_MUSIC directly, so it always
+        // agrees with the hardware buttons.
         val volumeRow = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -800,13 +793,12 @@ class SheetList(
         })
         col.addView(volumeRow)
 
-        // Sleep timer (F7, B): minimal audit N15 moves it directly under
-        // the transport — on the old tab screen it sat at the very bottom
-        // of a long scroll, the deepest spot in the app.
+        // Sleep timer: directly under the transport, where it is reachable
+        // without scrolling.
         col.addView(Ui.text(c, sleepLabel, 15f, Ui.ACCENT_TEXT, bold = true).apply {
             tag = "sleeptimer"
             gravity = Gravity.CENTER
-            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
+            minimumHeight = Ui.dp(c, 48) // touch target
             setPadding(0, Ui.dp(c, 6), 0, 0)
             Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { cb.onSleepTimerTap() }
@@ -852,8 +844,8 @@ class SheetList(
         val crossfadeOn = f.crossfadeOn
         val col = Ui.column(c)
 
-        // R2-03: 棚の曲にも歌詞・プロンプト（サービス／モデル）を後から
-        // 付け直せる導線。setSongText を UI から呼べるようにする。
+        // Any song on the shelf can get its title, lyrics and prompt
+        // (service / model) added or corrected later: this is the way in.
         val editRow = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, Ui.dp(c, 14), 0, 0)
@@ -861,8 +853,8 @@ class SheetList(
         editRow.addView(Ui.secondaryButton(c, "曲名・歌詞・プロンプトを編集") { cb.onEditSongText(song) })
         col.addView(editRow)
 
-        // Playback settings (#8): placed above destructive links so
-        // crossfade is easy to discover without scrolling past delete.
+        // Playback settings sit above the destructive links so crossfade is
+        // easy to find without scrolling past delete.
         col.addView(Ui.text(c, "再生の設定", Ui.TYPE_LABEL, Ui.TEXT, bold = true).apply {
             setPadding(0, Ui.dp(c, 18), 0, 0)
         })
@@ -882,7 +874,7 @@ class SheetList(
             if (crossfadeOn) Ui.ACCENT_TEXT else Ui.MUTED, bold = true,
         ).apply {
             gravity = Gravity.CENTER
-            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
+            minimumHeight = Ui.dp(c, 48) // touch target
             setPadding(Ui.dp(c, 16), 0, Ui.dp(c, 4), 0)
             Motion.pressable(this, -1)
             setOnClickListener { cb.onCrossfadeToggle() }
@@ -892,7 +884,7 @@ class SheetList(
         // Destructive / management links sit cleanly at the bottom.
         col.addView(Ui.text(c, "バージョンを外す", 13f, Ui.ACCENT_TEXT).apply {
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
+            minimumHeight = Ui.dp(c, 48) // touch target
             setPadding(0, Ui.dp(c, 10), 0, 0)
             Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { cb.onUnbundleVersion(current) }
@@ -900,7 +892,7 @@ class SheetList(
 
         col.addView(Ui.text(c, "この曲を削除", 13f, Ui.ACCENT_TEXT).apply {
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = Ui.dp(c, 48) // DR-03 touch target
+            minimumHeight = Ui.dp(c, 48) // touch target
             setPadding(0, Ui.dp(c, 4), 0, 0)
             Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { cb.onDeleteSong(song) }

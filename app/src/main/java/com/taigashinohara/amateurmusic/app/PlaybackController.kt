@@ -221,7 +221,7 @@ class PlaybackController(
     }
 
     /** Takes over whatever the session already holds (a queue the service
-     *  restored after a restart, or one activity activity did not start). */
+     *  restored after a restart, or one the activity did not start). */
     private fun adoptPlayerState(c: Player) {
         if (c.mediaItemCount == 0) return
         val ids = (0 until c.mediaItemCount).map { c.getMediaItemAt(it).mediaId }
@@ -277,7 +277,7 @@ class PlaybackController(
     /**
      * Plays [songId] on the local fallback player. Honest limits, told to
      * the user when the fallback takes over: no media notification / lock
-     * screen controls, and playback ends when activity screen is closed,
+     * screen controls, and playback ends when this screen is closed,
      * because the activity owns the player.
      */
     private fun startFallbackPlayback(songId: String, announce: Boolean) {
@@ -398,8 +398,8 @@ class PlaybackController(
             // A dead file (deleted/moved after import) or an undecodable
             // format must not fail silently: surface it, and move on to the
             // next queued song when there is one. If the parallel preflight
-            // already reported activity exact file as missing, its message is the
-            // clearer one — do not stack activity one on top.
+            // already reported this exact file as missing, its message is the
+            // clearer one — do not stack this one on top.
             val erroredId = activePlayer()?.currentMediaItem?.mediaId
             if (erroredId != null && erroredId == notFoundVersionId) {
                 notFoundVersionId = null
@@ -420,7 +420,7 @@ class PlaybackController(
     }
 
     /**
-     * The one entry point for "play activity song" (shelf rows, the resume
+     * The one entry point for "play this song" (shelf rows, the resume
      * card, the mini player and the Now play button all land here).
      *
      * The choice is reflected on screen immediately (the mini player
@@ -436,7 +436,7 @@ class PlaybackController(
         version?.let { state.currentVersionId = it.id }
         env.screen.render()
         lastPlayRequestSongId = songId
-        // The play request goes out NOW, on activity tap; the file-existence
+        // The play request goes out NOW, on this tap; the file-existence
         // check and the jacket extraction run BESIDE it (own executor),
         // never in front of it. Once the fallback owns playback, requests
         // never go back to the session funnel (no retries, no double play).
@@ -458,7 +458,7 @@ class PlaybackController(
             playIo.execute {
                 if (isUriPlayable(version.uri)) return@execute
                 env.mainHandler.post {
-                    // A newer tap supersedes activity request.
+                    // A newer tap supersedes this request.
                     if (env.destroyed || lastPlayRequestSongId != songId) return@post
                     val c = activePlayer() ?: return@post
                     if (c.currentMediaItem?.mediaId != version.id) return@post
@@ -525,8 +525,8 @@ class PlaybackController(
         c.playWhenReady = playWhenReady
         // The queue model takes the same ids in the same order. Persisting
         // it (restart restore), the history entry and the "heard" flag are
-        // the service's job: it sees activity playlist arrive and the first
-        // audible play, whether or not activity screen is still around.
+        // the service's job: it sees this playlist arrive and the first
+        // audible play, whether or not this screen is still around.
         state.queue.setAll(items.map { it.mediaId })
         queue.persist()
         if (fallback.active) {
@@ -544,10 +544,10 @@ class PlaybackController(
 
     /**
      * After a play is issued, check once that sound is actually on its
-     * way. The silent case activity catches: play() is accepted but playback
+     * way. The silent case this catches: play() is accepted but playback
      * never begins (e.g. audio focus held by another app) — no error is
      * delivered, the position just never moves. A deliberate pause clears
-     * playWhenReady, so it never trips activity (PlaybackRules.startStalled).
+     * playWhenReady, so it never trips this (PlaybackRules.startStalled).
      */
     fun armStartWatchdog() {
         env.mainHandler.postDelayed(object : Runnable {
@@ -636,8 +636,8 @@ class PlaybackController(
         requestPlaySong(songId)
     }
 
-    /** Transport buttons on いま: walk the existing shelf-order playlist —
-     *  the same queue the lock-screen next/previous already uses. */
+    /** Transport buttons: walk the existing shelf-order playlist — the same
+     *  queue the lock-screen next/previous uses. */
     fun nextTrack() {
         try {
             activePlayer()?.seekToNext()
@@ -732,7 +732,7 @@ class PlaybackController(
     }
 
     /** Sets the timer where it runs: in the playback service (so it keeps
-     *  working with activity screen gone), or on the local fallback player. */
+     *  working with this screen gone), or on the local fallback player. */
     fun setSleepTimer(mode: Int) {
         if (fallback.active) {
             fallbackSleep?.apply(mode)

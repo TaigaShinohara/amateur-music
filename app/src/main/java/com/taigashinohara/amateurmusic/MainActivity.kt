@@ -1,50 +1,16 @@
 package com.taigashinohara.amateurmusic
 
-import android.Manifest
-import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.database.ContentObserver
-import android.media.MediaMetadataRetriever
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.OpenableColumns
 import android.util.Log
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.SeekBar
-import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.media3.common.AudioAttributes
-import androidx.media3.common.C
-import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.session.MediaController
-import androidx.media3.session.SessionCommand
-import androidx.media3.session.SessionToken
-import com.google.common.util.concurrent.ListenableFuture
-import com.google.common.util.concurrent.MoreExecutors
 import com.taigashinohara.amateurmusic.app.AppChrome
 import com.taigashinohara.amateurmusic.app.AppEnv
 import com.taigashinohara.amateurmusic.app.ArtworkLoader
@@ -55,55 +21,24 @@ import com.taigashinohara.amateurmusic.app.PlaybackEvents
 import com.taigashinohara.amateurmusic.app.QueueController
 import com.taigashinohara.amateurmusic.app.SheetController
 import com.taigashinohara.amateurmusic.app.SongActions
-import com.taigashinohara.amateurmusic.app.styleDialogButtons
 import com.taigashinohara.amateurmusic.app.ScreenHost
-import com.taigashinohara.amateurmusic.data.ArtworkCache
-import com.taigashinohara.amateurmusic.data.EmbeddedArtwork
 import com.taigashinohara.amateurmusic.data.Library
 import com.taigashinohara.amateurmusic.data.LibraryStore
 import com.taigashinohara.amateurmusic.data.LibrarySnapshot
-import com.taigashinohara.amateurmusic.data.MediaStoreScanner
 import com.taigashinohara.amateurmusic.data.PendingItem
 import com.taigashinohara.amateurmusic.data.SampleData
-import com.taigashinohara.amateurmusic.data.ScannedFile
 import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongVersion
-import com.taigashinohara.amateurmusic.playback.FallbackState
-import com.taigashinohara.amateurmusic.playback.HandlerScheduler
-import com.taigashinohara.amateurmusic.playback.Lrc
-import com.taigashinohara.amateurmusic.playback.LrcLine
-import com.taigashinohara.amateurmusic.playback.MediaItems
-import com.taigashinohara.amateurmusic.playback.PlaybackGate
 import com.taigashinohara.amateurmusic.playback.PlaybackRules
-import com.taigashinohara.amateurmusic.playback.PlaybackService
-import com.taigashinohara.amateurmusic.playback.QueueOps
-import com.taigashinohara.amateurmusic.playback.QueueState
-import com.taigashinohara.amateurmusic.playback.SleepTimer
-import com.taigashinohara.amateurmusic.playback.SleepTimerController
-import com.taigashinohara.amateurmusic.playback.SleepTimerExtras
-import com.taigashinohara.amateurmusic.ui.HistoryEntryView
-import com.taigashinohara.amateurmusic.ui.Motion
-import com.taigashinohara.amateurmusic.ui.PlayPauseDrawable
-import com.taigashinohara.amateurmusic.ui.QueueEntryView
 import com.taigashinohara.amateurmusic.ui.InboxList
 import com.taigashinohara.amateurmusic.ui.InboxState
 import com.taigashinohara.amateurmusic.ui.ScreenCallbacks
-import com.taigashinohara.amateurmusic.ui.SheetList
-import com.taigashinohara.amateurmusic.ui.SheetState
 import com.taigashinohara.amateurmusic.ui.ShelfActions
 import com.taigashinohara.amateurmusic.ui.ShelfList
 import com.taigashinohara.amateurmusic.ui.ShelfState
-import com.taigashinohara.amateurmusic.ui.SheetDragLayout
-import com.taigashinohara.amateurmusic.ui.SheetHost
-import com.taigashinohara.amateurmusic.ui.SpringDriver
-import com.taigashinohara.amateurmusic.ui.SpringValue
 import com.taigashinohara.amateurmusic.ui.ShelfFilter
-import com.taigashinohara.amateurmusic.ui.ShelfQuery
 import com.taigashinohara.amateurmusic.ui.ShelfSort
 import com.taigashinohara.amateurmusic.ui.Ui
-import java.io.File
-import java.util.UUID
-import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity(), ScreenCallbacks {
@@ -122,9 +57,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private lateinit var artwork: ArtworkLoader
     private lateinit var sheet: SheetController
     private lateinit var chrome: AppChrome
-
-
-
 
     /** Render coalescing: at most one queued full render per frame, however
      *  many state changes arrive together. */
@@ -198,11 +130,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             render()
         }
     }
-
-    /** The mini player's content-padding animator, so a flip mid-animation
-     *  restarts from the current padding instead of jumping. */
-    private var contentPadAnimator: android.animation.ValueAnimator? = null
-    private var contentPadBottom = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -298,8 +225,8 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onDestroy() {
         // Stop the position polling loop and any pending sleep-timer callback
-        // with this instance: before this fix, every rotation left another
-        // loop running forever against a detached view hierarchy.
+        // with this instance: a loop left running would keep polling a
+        // detached view hierarchy after every rotation.
         env.destroyed = true
         sheet.cancelAnimation()
         chrome.cancelAnimations()
@@ -465,8 +392,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     override fun onPermissionLater() = importer.onPermissionLater()
 
     override fun onPermissionSettings() = importer.onPermissionSettings()
-
-    // ---------- unbundle / song text (R2-01 / R2-03) ----------
 
     override fun onUnbundleVersion(version: SongVersion) = actions.confirmUnbundle(version)
 

@@ -28,12 +28,11 @@ internal fun <T : Any> listDiffConfig(key: (T) -> Any): AsyncDifferConfig<T> =
         override fun areContentsTheSame(oldItem: T, newItem: T): Boolean = oldItem == newItem
     }).setBackgroundThreadExecutor { it.run() }.build()
 
-/** A vertical list on the app background. [padding] is the old content
- *  column's padding (dp): rows run edge to edge inside it, and content
- *  still scrolls through the bottom padding (the host's insets handle the
- *  tab bar and mini player). Item animations stay off — the screens never
- *  animated their rows, and a change animation would cross-fade two holders
- *  over the search field. */
+/** A vertical list on the app background, padded by the given dp on each
+ *  side: rows run edge to edge inside the padding, and content scrolls
+ *  through the bottom padding (the host's insets handle the tab bar and
+ *  mini player). Item animations stay off: rows do not animate, and a change
+ *  animation would cross-fade two holders over the search field. */
 internal fun newListView(
     c: Context,
     leftDp: Int, topDp: Int, rightDp: Int, bottomDp: Int,
