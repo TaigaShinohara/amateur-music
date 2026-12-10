@@ -231,8 +231,13 @@ class PlaybackService : MediaLibraryService() {
                 .build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(commands)
-                .setSessionExtras(sleepExtras())
                 .build()
+        }
+
+        override fun onPostConnect(session: MediaSession, controller: MediaSession.ControllerInfo) {
+            // A controller that connects mid-timer (a rotated activity, a
+            // reopened app) learns the timer's state right away.
+            session.setSessionExtras(controller, sleepExtras())
         }
 
         override fun onCustomCommand(

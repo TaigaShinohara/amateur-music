@@ -561,6 +561,7 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
 object LibraryStore {
     private val lock = Any()
     private var shared: JsonLibraryDao? = null
+    private var sharedPath: String? = null
 
     /**
      * The one store instance of this process. The playback service and the
@@ -569,9 +570,19 @@ object LibraryStore {
      * writes.
      */
     fun shared(context: Context): LibraryDao = synchronized(lock) {
-        shared ?: JsonLibraryDao(
-            File(context.applicationContext.filesDir, "amateur-library.json")
-        ).also { shared = it }
+        val file = File(context.applicationContext.filesDir, "amateur-library.json")
+        val current = shared
+        // Keyed by path (and the directory still existing): in production
+        // that is one constant file, so this is a plain singleton; a test
+        // harness that swaps the app's data directory gets a fresh store
+        // instead of a stale one.
+        if (current != null && sharedPath == file.absolutePath && file.parentFile?.exists() == true) {
+            return@synchronized current
+        }
+        JsonLibraryDao(file).also {
+            shared = it
+            sharedPath = file.absolutePath
+        }
     }
 
     /** Kept for existing callers; same shared instance. */
@@ -580,7 +591,10 @@ object LibraryStore {
     fun inMemory(): LibraryDao = JsonLibraryDao(null)
 
     /** Test hook: forget the process-wide instance. */
-    internal fun resetSharedForTests() = synchronized(lock) { shared = null }
+    internal fun resetSharedForTests() = synchronized(lock) {
+        shared = null
+        sharedPath = null
+    }
 }
 
 fun SongEntity.toModel() = Song(id, title, baseKey, createdAtMs, starred, heard, lyrics, prompt, service, model)
