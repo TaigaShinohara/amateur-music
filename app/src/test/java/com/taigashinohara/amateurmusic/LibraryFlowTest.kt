@@ -3,6 +3,7 @@ package com.taigashinohara.amateurmusic
 import com.taigashinohara.amateurmusic.data.Bundler
 import com.taigashinohara.amateurmusic.data.Library
 import com.taigashinohara.amateurmusic.data.LibraryStore
+import com.taigashinohara.amateurmusic.data.MediaStoreScanner
 import com.taigashinohara.amateurmusic.data.PendingItem
 import com.taigashinohara.amateurmusic.data.ScannedFile
 import com.taigashinohara.amateurmusic.data.Song
@@ -52,6 +53,42 @@ class BundlerTest {
         )
         assertTrue(d is Bundler.Decision.NewSong)
         assertEquals("Hoshi no Uta", (d as Bundler.Decision.NewSong).title)
+    }
+
+    @Test
+    fun autoBundleStripsVersionSuffixFromMediaStoreTitle() {
+        // Android MediaStore sets TITLE = filename without extension (e.g. "Midnight_Neon_v1").
+        val d1 = Bundler.decide(
+            ScannedFile("u1", "Midnight_Neon_v1.mp3", "Midnight_Neon_v1", 60_000, 1000),
+            emptyList(),
+        )
+        assertTrue(d1 is Bundler.Decision.NewSong)
+        val newSong = d1 as Bundler.Decision.NewSong
+        assertEquals("Midnight_Neon", newSong.title)
+        assertEquals("midnight_neon", newSong.baseKey)
+        assertEquals("v1", newSong.label)
+
+        assertEquals("Midnight_Neon", Bundler.cleanTitle("Midnight_Neon-v2"))
+        assertEquals("Midnight Neon", Bundler.cleanTitle("Midnight Neon (1)"))
+        assertEquals("Mr. Brightside", Bundler.cleanTitle("Mr. Brightside v2"))
+    }
+
+    @Test
+    fun mediaStoreSelectionIncludesDownloadsAndRecordings() {
+        val (selQ, argsQ) = MediaStoreScanner.buildSelection(sdkInt = 34)
+        assertTrue(selQ.contains("OR"))
+        assertTrue(argsQ.any { it.contains("Download") })
+        assertTrue(argsQ.any { it.contains("Recordings") })
+        assertTrue(argsQ.any { it.contains("SoundRecorder") })
+        // Music is matched as a path prefix, not a loose substring (which
+        // would also catch Android/media/<app>/Music and the like).
+        assertTrue(argsQ.contains("Music/%"))
+
+        val (selLegacy, argsLegacy) = MediaStoreScanner.buildSelection(sdkInt = 28)
+        assertTrue(selLegacy.contains("OR"))
+        assertTrue(argsLegacy.any { it.contains("/Download/") })
+        assertTrue(argsLegacy.any { it.contains("/Recordings/") })
+        assertTrue(argsLegacy.contains("%/Music/%"))
     }
 }
 
@@ -243,7 +280,12 @@ class LibraryFlowTest {
         assertEquals(1_900_000L, SleepTimer.deadlineMs(1_000_000L, 15))
         assertTrue(SleepTimer.isDue(2_000_000L, 1_900_000L))
         assertFalse(SleepTimer.isDue(1_000_000L, 1_900_000L))
-        assertEquals(listOf(15, 30, 60), SleepTimer.OPTIONS_MINUTES)
+        assertEquals(listOf(5, 10, 15, 30, 60), SleepTimer.OPTIONS_MINUTES)
+        assertEquals(90_000L, SleepTimer.remainingMs(1_000_000L, 1_090_000L))
+        assertEquals(0L, SleepTimer.remainingMs(2_000_000L, 1_090_000L))
+        assertEquals("あと1:30で止まる", SleepTimer.activeLabel(1_000_000L, 1_090_000L))
+        assertEquals("この曲の終わりで止まる", SleepTimer.activeLabel(1_000_000L, null, endOfTrack = true))
+        assertEquals("スリープタイマー", SleepTimer.activeLabel(1_000_000L, null, endOfTrack = false))
     }
 
     @Test
@@ -355,7 +397,82 @@ class LibraryFlowTest {
         // Minimal audit W4/R10: the set-state label is the state alone;
         // the old （タップで変更） re-explanation is gone.
         assertEquals("スリープタイマー", SleepTimer.label(null))
+        assertEquals("この曲の終わりで止まる", SleepTimer.label(SleepTimer.END_OF_TRACK))
         assertEquals("あと15分で止まる", SleepTimer.label(15))
         assertEquals("あと60分で止まる", SleepTimer.label(60))
+    }
+
+    @Test
+    fun clearIgnoredRecoversDeletedAndDiscardedFiles() {
+        library.importScanned(
+            listOf(
+                ScannedFile("uri://a1", "Midnight_Neon_v1.mp3", "Midnight_Neon_v1", 60_000, 1_000),
+                ScannedFile("uri://a2", "Midnight_Neon_v2.mp3", "Midnight_Neon_v2", 62_000, 2_000),
+                ScannedFile("uri://x1", "audio_999.mp3", null, 10_000, 3_000),
+            )
+        )
+        val snap0 = library.snapshot()
+        assertEquals("Midnight_Neon", snap0.songs.single().song.title)
+        assertEquals(0, library.ignoredCount())
+
+        library.deleteSong(snap0.songs.single().song.id)
+        library.discardPending(snap0.pending.single().id)
+        assertEquals(3, library.ignoredCount())
+
+        val cleared = library.clearIgnored()
+        assertEquals(3, cleared)
+        assertEquals(0, library.ignoredCount())
+
+        val reimported = library.importScanned(
+            listOf(
+                ScannedFile("uri://a1", "Midnight_Neon_v1.mp3", "Midnight_Neon_v1", 60_000, 1_000),
+                ScannedFile("uri://x1", "audio_999.mp3", null, 10_000, 3_000),
+            )
+        )
+        assertEquals(1, reimported.addedSongs)
+        assertEquals(1, reimported.addedPending)
+    }
+
+    @Test
+    fun unbundleVersionPreservesLyricsPromptServiceModelAndTitle() {
+        library.importScanned(
+            listOf(ScannedFile("uri://a1", "Ame no Theme.mp3", null, 60_000, 1_000))
+        )
+        val song = library.snapshot().songs.single()
+        library.renameSong(song.song.id, "雨の日のテーマ")
+        library.setSongText(song.song.id, "傘の下で", "lo-fi rain", "Suno", "v4.5")
+
+        assertTrue(library.unbundleVersion(song.versions.single().id))
+        val pending = library.snapshot().pending.single()
+        assertEquals("雨の日のテーマ", pending.title)
+        assertEquals("傘の下で", pending.lyrics)
+        assertEquals("lo-fi rain", pending.prompt)
+        assertEquals("Suno", pending.service)
+        assertEquals("v4.5", pending.model)
+
+        // Resolving back as a new song restores all carried metadata.
+        library.resolvePending(pending.id, null)
+        val restored = library.snapshot().songs.single().song
+        assertEquals("雨の日のテーマ", restored.title)
+        assertEquals("傘の下で", restored.lyrics)
+        assertEquals("lo-fi rain", restored.prompt)
+        assertEquals("Suno", restored.service)
+        assertEquals("v4.5", restored.model)
+    }
+
+    @Test
+    fun setPendingTextStoresOptionalTitleServiceModel() {
+        library.importScanned(
+            listOf(ScannedFile("uri://x1", "audio_999.mp3", null, 10_000, 1_000))
+        )
+        val p = library.snapshot().pending.single()
+        library.setPendingText(p.id, "歌詞", "プロンプト", title = "仮タイトル", service = "Udio", model = "v1.5")
+        library.resolvePending(p.id, null)
+        val song = library.snapshot().songs.single().song
+        assertEquals("仮タイトル", song.title)
+        assertEquals("歌詞", song.lyrics)
+        assertEquals("プロンプト", song.prompt)
+        assertEquals("Udio", song.service)
+        assertEquals("v1.5", song.model)
     }
 }

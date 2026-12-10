@@ -14,7 +14,7 @@ object Bundler {
     }
 
     private val versionToken = Regex(
-        """(?i)[ _\-(\[]*v(?:er)?\s*(\d+)[)\]]?|[ _\-]\((\d+)\)|[ _\-](\d+)$"""
+        """(?i)(?:[ _\-(\[]+|^)v(?:er)?\.?\s*(\d+)[)\]]?|[ _\-]+\((\d+)\)|[ _\-]+(\d+)$"""
     )
     private val meaningless = Regex(
         """(?i)^(audio|untitled|track|recording|record|voice|memo|song|music)?[ _\-]?\d*$"""
@@ -24,14 +24,23 @@ object Bundler {
     fun baseKey(rawName: String): String {
         var s = rawName.substringBeforeLast('.', rawName)
         s = versionToken.replace(s, "")
-        return s.trim().lowercase().replace(Regex("""\s+"""), " ")
+        return s.trim().trimEnd('_', '-', ' ').lowercase().replace(Regex("""\s+"""), " ")
+    }
+
+    /** Clean a human-readable title (e.g. from MediaStore TITLE) by stripping
+     *  version suffixes like `_v1`, `-v2`, ` v1`, `(1)` without clobbering
+     *  dots that belong to the title itself. */
+    fun cleanTitle(rawTitle: String): String {
+        val cleaned = versionToken.replace(rawTitle.trim(), "")
+            .trim()
+            .trimEnd('_', '-', ' ')
+        return cleaned.ifEmpty { rawTitle.trim() }
     }
 
     /** Human title from a file name: base key with its original casing kept. */
     fun displayTitle(rawName: String): String {
-        var s = rawName.substringBeforeLast('.', rawName)
-        s = versionToken.replace(s, "")
-        return s.trim().ifEmpty { rawName }
+        val withoutExt = rawName.substringBeforeLast('.', rawName)
+        return cleanTitle(withoutExt).ifEmpty { rawName }
     }
 
     /** Explicit version number written in the file name, if any (v2, (3), _2). */
@@ -54,6 +63,30 @@ object Bundler {
         return "v$n"
     }
 
+    /** MediaStore reports a missing artist as "<unknown>"; blank and that
+     *  placeholder both mean "no artist". */
+    fun normalizeArtist(raw: String?): String? {
+        val t = raw?.trim().orEmpty()
+        if (t.isEmpty() || t.equals("<unknown>", ignoreCase = true)) return null
+        return t.lowercase()
+    }
+
+    /**
+     * True when [file] names an artist and the song's existing versions
+     * name only other artists. Commercial music in the Music folder often
+     * shares titles across artists ("Intro", "Home"); an exact title match
+     * alone must not glue two artists' tracks into one song. A song whose
+     * versions carry no artist at all (self-made files, versions imported
+     * before artists were recorded) gives nothing to contradict, so the
+     * existing title/name rules still apply there.
+     */
+    fun artistConflicts(file: ScannedFile, versions: List<SongVersion>): Boolean {
+        val fileArtist = normalizeArtist(file.artist) ?: return false
+        val known = versions.mapNotNull { normalizeArtist(it.artist) }
+        if (known.isEmpty()) return false
+        return fileArtist !in known
+    }
+
     fun decide(file: ScannedFile, library: List<SongWithVersions>): Decision {
         val key = baseKey(file.fileName)
         // 1) Metadata title matches an existing song exactly.
@@ -63,6 +96,8 @@ object Bundler {
                 it.song.title.equals(metaTitle, ignoreCase = true) || it.song.baseKey == baseKey(metaTitle)
             }
             if (byMeta != null) {
+                // Same title, different artist: do not guess — 入れる.
+                if (artistConflicts(file, byMeta.versions)) return Decision.Uncertain
                 return Decision.ToSong(byMeta.song.id, nextLabel(byMeta.versions, file.fileName))
             }
         }
@@ -70,6 +105,7 @@ object Bundler {
         if (key.isNotEmpty()) {
             val byName = library.firstOrNull { it.song.baseKey == key }
             if (byName != null) {
+                if (artistConflicts(file, byName.versions)) return Decision.Uncertain
                 return Decision.ToSong(byName.song.id, nextLabel(byName.versions, file.fileName))
             }
         }
@@ -78,7 +114,10 @@ object Bundler {
             return Decision.Uncertain
         }
         // 4) A real, new name -> a new song on the shelf.
-        val title = metaTitle ?: displayTitle(file.fileName)
+        // MediaStore TITLE often mirrors the filename without extension (e.g.
+        // "Midnight_Neon_v1"), so strip version suffixes from candidate titles too.
+        val cleanMeta = metaTitle?.let { cleanTitle(it) }?.takeIf { it.isNotEmpty() }
+        val title = cleanMeta ?: displayTitle(file.fileName)
         return Decision.NewSong(title, key, nextLabel(emptyList(), file.fileName))
     }
 }

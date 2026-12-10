@@ -42,6 +42,25 @@ class PlaybackRulesTest {
     }
 
     @Test
+    fun versionSwitchPlanPreservesPositionAndPlayWhenReady() {
+        // Paused at 0:18 -> stays paused at 0:18 on a longer or equal version.
+        assertEquals(
+            PlaybackRules.VersionSwitchPlan(positionMs = 18_000L, playWhenReady = false),
+            PlaybackRules.versionSwitchPlan(positionMs = 18_000L, newDurationMs = 60_000L, playWhenReady = false),
+        )
+        // Playing at 0:50 -> stays playing, clamped to shorter version's safe end.
+        assertEquals(
+            PlaybackRules.VersionSwitchPlan(positionMs = 29_000L, playWhenReady = true),
+            PlaybackRules.versionSwitchPlan(positionMs = 50_000L, newDurationMs = 30_000L, playWhenReady = true),
+        )
+        // Paused with unknown target duration -> keeps position and stays paused.
+        assertEquals(
+            PlaybackRules.VersionSwitchPlan(positionMs = 18_000L, playWhenReady = false),
+            PlaybackRules.versionSwitchPlan(positionMs = 18_000L, newDurationMs = 0L, playWhenReady = false),
+        )
+    }
+
+    @Test
     fun seekTargetClampsToTrackBounds() {
         // ±10-second seek (#4, v0.9.0): plain addition mid-track.
         assertEquals(40_000L, PlaybackRules.seekTarget(30_000L, 10_000L, 60_000L))

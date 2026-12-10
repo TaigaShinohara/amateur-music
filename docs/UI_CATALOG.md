@@ -50,7 +50,7 @@ ART_DIRECTION.md の役割表が正本。コードでは `Ui` のテーマ変数
 | タブバー | `MainActivity.buildTabBar` | 全画面 | 棚／入れるの2タブ（v0.8.0〜）。97% 不透明＋上ヘアライン、選択＝赤＋太字 |
 | ダイアログ | 平台 AlertDialog＋ `styleDialogButtons` | 許可・編集・外す確認 等5種 | 確定＝ACCENT_TEXT 太字、取消＝MUTED。面・角丸・入力欄は平台のまま（下記 例外） |
 | スピナー | 平台 Spinner＋カスタム Adapter | 入れる の束ね先 | 下記 例外 |
-| ウィジェット | `PlayerWidgetProvider`＋XML | ホーム画面 | 曲色ビットマップ、昼夜は values(-night) |
+| ウィジェット | `PlayerWidgetProvider`＋XML | ホーム画面 | 曲色ビットマップ（ジャケットがあればそれ）、再生/一時停止・次へ、昼夜は values(-night)。再生状態は再生サービスが更新 |
 | 検索フィールド | `Screens.shelf` の EditText（tag=searchfield） | 棚（検索ON時のみ） | 並び替え行左端の「検索」ラベルで開閉。開いている間だけ存在し、閉じるとクエリも消える。再描画時はフォーカスを引き継ぐ（v0.9.0〜） |
 | 並び替え行 | `Screens.shelf` の sortRow | 棚 | 左＝検索トグル、右＝「並び替え：〈現在順〉▾」。選択肢はホストの単一選択ダイアログ（v0.9.0〜） |
 | 長押しメニュー | `MainActivity.onSongLongPress` の平台ダイアログ | 棚の曲行 | 「次に再生」「あとで再生」の2択。常時表示要素を増やさないための置き場（v0.9.0〜） |

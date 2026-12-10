@@ -2,6 +2,7 @@ package com.taigashinohara.amateurmusic.playback
 
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import com.taigashinohara.amateurmusic.data.SongVersion
 import com.taigashinohara.amateurmusic.data.LibrarySnapshot
 import com.taigashinohara.amateurmusic.data.SongWithVersions
 
@@ -69,19 +70,13 @@ object LibraryTree {
     }
 
     private fun songItem(swv: SongWithVersions, uri: String, versionId: String): MediaItem {
-        val song = swv.song
-        val metadata = MediaMetadata.Builder()
-            .setTitle(song.title)
-            .setArtist(song.service.takeIf { it.isNotEmpty() })
-            .setIsBrowsable(false)
-            .setIsPlayable(true)
-            .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
-            .build()
-        return MediaItem.Builder()
-            .setMediaId(versionId)
-            .setUri(uri)
-            .setMediaMetadata(metadata)
-            .build()
+        // Built from the version itself, so a car browsing the tree and
+        // the phone's queue describe a song identically. No artwork URI
+        // here: the browsing client lives in another process and cannot
+        // open this app's private files.
+        val version = swv.versions.firstOrNull { it.id == versionId }
+            ?: SongVersion(versionId, swv.song.id, "", uri, "", 0L)
+        return MediaItems.forVersion(swv.song, version.copy(uri = uri))
     }
 
     private fun folder(id: String, title: String): MediaItem {

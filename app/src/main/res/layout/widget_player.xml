@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- DR-08: no fake play glyph — the whole widget opens the app, and it
-     says so by its face (last song + its service/date). The artwork is an
-     ImageView whose bitmap the provider draws in the song's own color,
-     matching the in-app tile. -->
+<!-- The face is "last song — tap to open", plus two real transport
+     buttons (play/pause, next) that act on the playback service. The
+     artwork is an ImageView whose bitmap the provider draws: the song's
+     embedded jacket when one is cached, otherwise a tile in the song's own
+     color matching the in-app tile. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
@@ -19,26 +20,51 @@
         android:contentDescription="アートワーク" />
 
     <LinearLayout
-        android:layout_width="wrap_content"
+        android:layout_width="0dp"
         android:layout_height="wrap_content"
+        android:layout_weight="1"
         android:layout_marginStart="12dp"
         android:orientation="vertical">
 
         <TextView
             android:id="@+id/widget_title"
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="アマチュアミュージック"
+            android:maxLines="1"
+            android:ellipsize="end"
             android:textSize="15sp"
             android:textStyle="bold"
             android:textColor="@color/widget_text" />
 
         <TextView
             android:id="@+id/widget_sub"
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="まだ聞いていません"
+            android:maxLines="1"
+            android:ellipsize="end"
             android:textSize="12sp"
             android:textColor="@color/widget_muted" />
     </LinearLayout>
+
+    <ImageButton
+        android:id="@+id/widget_play"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:background="@null"
+        android:padding="10dp"
+        android:scaleType="fitCenter"
+        android:src="@drawable/ic_widget_play"
+        android:contentDescription="再生／一時停止" />
+
+    <ImageButton
+        android:id="@+id/widget_next"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:background="@null"
+        android:padding="10dp"
+        android:scaleType="fitCenter"
+        android:src="@drawable/ic_widget_next"
+        android:contentDescription="次の曲" />
 </LinearLayout>

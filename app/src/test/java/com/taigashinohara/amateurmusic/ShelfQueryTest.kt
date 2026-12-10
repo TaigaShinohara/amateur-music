@@ -9,6 +9,7 @@ import com.taigashinohara.amateurmusic.ui.ShelfQuery
 import com.taigashinohara.amateurmusic.ui.ShelfSort
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,19 +28,22 @@ class ShelfQueryTest {
         heard: Boolean = false,
         lyrics: String = "",
         prompt: String = "",
+        service: String = "",
+        model: String = "",
         durationMs: Long = 60_000,
     ): SongWithVersions {
         val s = Song(
             id, title, title, createdAtMs,
             starred = starred, heard = heard, lyrics = lyrics, prompt = prompt,
+            service = service, model = model,
         )
         return SongWithVersions(s, listOf(SongVersion("v-$id", id, "v1", "uri://$id", "$id.mp3", durationMs)))
     }
 
     private val snap = LibrarySnapshot(
         songs = listOf(
-            song("s1", "雨の歌", 3_000, starred = true, heard = true, lyrics = "あめあめ", durationMs = 30_000),
-            song("s2", "駅前", 1_000, heard = false, prompt = "morning station", durationMs = 90_000),
+            song("s1", "雨の歌", 3_000, starred = true, heard = true, lyrics = "あめあめ\n傘の下", service = "Suno", model = "v4", durationMs = 30_000),
+            song("s2", "駅前", 1_000, heard = false, prompt = "morning station chill lo-fi", service = "Udio", durationMs = 90_000),
             song("s3", "海辺", 2_000, starred = true, heard = false, durationMs = 60_000),
         ),
         pending = emptyList(),
@@ -65,14 +69,23 @@ class ShelfQueryTest {
     }
 
     @Test
-    fun searchReplacesTheChipAndLooksAcrossAllSongs() {
-        // "駅前" is not starred, yet search finds it while the STARRED
-        // chip is selected — search replaces the chip's job.
+    fun searchAndFilterCombineWithAndLogic() {
+        // "駅前" is NOT starred, so STARRED + "駅前" returns empty (AND semantics).
         assertEquals(
-            listOf("s2"),
+            emptyList<String>(),
             ids(ShelfQuery.visible(snap, ShelfFilter.STARRED, "駅前", ShelfSort.NEWEST)),
         )
-        // Lyrics and prompt are searchable text too.
+        // "雨" IS starred, so STARRED + "雨" returns s1.
+        assertEquals(
+            listOf("s1"),
+            ids(ShelfQuery.visible(snap, ShelfFilter.STARRED, "雨", ShelfSort.NEWEST)),
+        )
+        // UNHEARD + "MORNING" matches s2 (unheard + prompt contains morning).
+        assertEquals(
+            listOf("s2"),
+            ids(ShelfQuery.visible(snap, ShelfFilter.UNHEARD, "MORNING", ShelfSort.NEWEST)),
+        )
+        // RECENT (all) + lyrics/prompt search works across all songs.
         assertEquals(
             listOf("s1"),
             ids(ShelfQuery.visible(snap, ShelfFilter.RECENT, "あめあめ", ShelfSort.NEWEST)),
@@ -84,13 +97,43 @@ class ShelfQueryTest {
     }
 
     @Test
+    fun matchSnippetReturnsOneLineExcerptForNonTitleMatchesOnly() {
+        val s1 = snap.songs[0].song
+        val s2 = snap.songs[1].song
+
+        // Blank query or title-only match -> null.
+        assertNull(ShelfQuery.matchSnippet(s1, ""))
+        assertNull(ShelfQuery.matchSnippet(s1, "   "))
+        assertNull(ShelfQuery.matchSnippet(s1, "雨の歌"))
+        assertNull(ShelfQuery.matchSnippet(s1, "雪"))
+
+        // Prompt match.
+        val promptSnippet = ShelfQuery.matchSnippet(s2, "MORNING")
+        assertTrue(promptSnippet != null && promptSnippet.startsWith("プロンプト: ") && promptSnippet.contains("morning"))
+
+        // Lyrics match (newlines collapsed to single line).
+        val lyricsSnippet = ShelfQuery.matchSnippet(s1, "傘の下")
+        assertTrue(lyricsSnippet != null && lyricsSnippet.startsWith("歌詞: ") && !lyricsSnippet.contains("\n"))
+
+        // Service & model matches.
+        assertEquals("サービス: Suno", ShelfQuery.matchSnippet(s1, "suno"))
+        assertEquals("モデル: v4", ShelfQuery.matchSnippet(s1, "v4"))
+    }
+
+    @Test
     fun sortsOrderTheVisibleList() {
         assertEquals(
             listOf("s2", "s3", "s1"),
             ids(ShelfQuery.visible(snap, ShelfFilter.RECENT, "", ShelfSort.OLDEST)),
         )
+        // Title order is the Japanese collator's (kana by reading, kanji in
+        // the platform's JIS / CLDR order), not code-point order. The kana
+        // rules are pinned in ScanAndQueueConsistencyTest; here the sort
+        // must agree with the collator itself.
+        val collator = ShelfQuery.titleCollator()
         assertEquals(
-            listOf("s3", "s1", "s2"), // 海(6D77) < 雨(96E8) < 駅(99C5) in code-point order
+            snap.songs.sortedWith { a, b -> collator.compare(a.song.title, b.song.title) }
+                .map { it.song.id },
             ids(ShelfQuery.visible(snap, ShelfFilter.RECENT, "", ShelfSort.TITLE)),
         )
         assertEquals(

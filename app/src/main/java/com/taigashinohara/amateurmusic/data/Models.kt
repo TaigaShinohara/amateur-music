@@ -23,6 +23,10 @@ data class SongVersion(
     val fileName: String,
     val durationMs: Long,
     val format: String = "",
+    /** MediaStore ARTIST at import (blank for self-made files). The
+     *  bundler refuses to merge files whose artist differs from the
+     *  song's existing versions. */
+    val artist: String = "",
 )
 
 /** A file the importer could not place automatically. Lives in 入れる only. */
@@ -35,6 +39,10 @@ data class PendingItem(
     val suggestedSongId: String? = null,
     val lyrics: String = "",
     val prompt: String = "",
+    val title: String = "",
+    val service: String = "",
+    val model: String = "",
+    val artist: String = "",
 )
 
 /** Where playback last stopped; the 棚 "続き" card is built from this alone. */
@@ -60,9 +68,20 @@ data class LibrarySnapshot(
     val resume: ResumePoint?,
     val history: List<PlayHistoryEntry> = emptyList(),
 ) {
-    fun song(id: String): SongWithVersions? = songs.firstOrNull { it.song.id == id }
-    fun version(id: String): SongVersion? =
-        songs.asSequence().flatMap { it.versions.asSequence() }.firstOrNull { it.id == id }
+    // Id indexes: song()/version() are called per row / per queue item,
+    // so a linear scan made list building O(n^2). Built once, lazily.
+    private val songIndex: Map<String, SongWithVersions> by lazy {
+        songs.associateBy { it.song.id }
+    }
+    private val versionIndex: Map<String, SongVersion> by lazy {
+        HashMap<String, SongVersion>(songs.size * 2).also { m ->
+            for (s in songs) for (v in s.versions) m[v.id] = v
+        }
+    }
+
+    fun song(id: String): SongWithVersions? = songIndex[id]
+    fun version(id: String): SongVersion? = versionIndex[id]
+    fun hasVersion(id: String): Boolean = versionIndex.containsKey(id)
 }
 
 /** A file found by the MediaStore / Downloads scan. */
@@ -72,4 +91,6 @@ data class ScannedFile(
     val titleMeta: String?,
     val durationMs: Long,
     val dateMs: Long,
+    /** MediaStore ARTIST, or null when absent / "<unknown>". */
+    val artist: String? = null,
 )
