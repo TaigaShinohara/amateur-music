@@ -4,6 +4,7 @@
 設計正本: `~/workspace/goals/ai-4/files/`（CONCEPT_v2 / FLOW_v1 / MOCK_v1 / SPEC_v1、いずれも承認済み）
 
 ## 変更履歴（要点）
+- v0.12.0（versionCode 12）：一覧の差分更新化と MainActivity の責務分割（見た目・操作は v0.11.0 と同じ。内部構造のみ）。①棚・入れる・再生シートの「つぎ」を RecyclerView＋ListAdapter/DiffUtil 化：状態が変わるたびに全部作り直すのをやめ、変わった行だけ更新する。スクロール位置（タブごと）・検索欄のフォーカスとカーソル・大見出しの縮小はそのまま保たれる。1,000曲でも作られる行Viewは画面分程度②MainActivity（約2,650行）を責務ごとのクラスへ分割（約440行に）：再生制御（接続・Gate・フォールバック）／キュー／再生シート／タブバー・ミニプレイヤー／曲への操作とダイアログ／取り込み・権限・バックアップ／試聴／ジャケ読込③v0.11.0 を初めて実ビルド・実テストして検証（ビルド成功・テスト132件合格。コードの修正は不要だった）
 - v0.11.0（versionCode 11）：毎日使える信頼性の底上げ（コードレビュー指摘の一括対応）。①スリープタイマー・続き位置・再生履歴・キューをサービス側へ移管（画面を閉じても正しく止まる／記録される）②ライブラリJSONの破損時は `.corrupt-<日時>` へ退避→`.bak`から復旧、書き込みは tmp→fsync→rename、自動バックアップ有効化、設定から書き出し／読み込み③削除・外す・消えたファイルはその曲のキュー項目だけを除去④「つぎ」をシャッフル順で表示⑤大量曲対策（ID索引・書き込み分離・ジャケットのLRU/縮小デコード・MediaItemにURI参照）⑥取り込み先に Music を追加、消えたファイルの掃除、MediaStore変更のデバウンス、別アーティスト同名曲を誤束ねしない安全策⑦通知・ロック画面のメタデータ拡充、日本語の曲名順、ウィジェットの再生/次へ、セッション接続の許可制
 - v0.3.0（versionCode 3）：UX審査v2（UX_REVIEW_v2_IMPL）の重大3件を解消。①誤束ねを外す導線（いま画面「このバージョンを外す（入れるへ戻す）」→ Library.unbundleVersion で未確定に戻し、束ね直し／新規化できる。最後の1バージョンを外すと曲も消え、続き位置も消える）②許可の行き止まり解消（棚の右上に歯車＝取り込み設定、許可が無い間は棚に「取り込みは止まっています＋許可する」の行が残り、再要求不可の状態では端末設定への案内を出す）③棚の曲への歌詞・プロンプト後付け（いま画面「歌詞・プロンプトを編集」から歌詞／プロンプト／サービス／モデルを編集し setSongText で保存）
 
@@ -24,6 +25,13 @@
 - 再生サービスの責務: スリープタイマー／続き位置の保存／再生履歴／キューの永続化と復元／ウィジェットの再生状態。画面（Activity）はこれらを表示・指示するだけ。接続できるのは自アプリ・システムUI（通知・ロック画面・ヘッドセット）・Android Auto のみ
 - 初回はサンプル曲（生成WAV・歌詞・プロンプト付き）で空でない棚から始まる
 
+## コード構成
+- `MainActivity`：組み立て（ビュー階層・コントローラの結線）、`render()` の指揮、`ScreenCallbacks` の委譲、ライフサイクルだけ
+- `app/`：`AppState`（画面状態）／`AppEnv`（activity・library・io）／`PlaybackController`（再生サービス接続・PlaybackGate・ローカルフォールバック・トランスポート・スリープ）／`QueueController`／`SheetController`（展開シートの開閉・ドラッグ・描画）／`AppChrome`（タブバー・ミニプレイヤー・インセット）／`SongActions`（曲・入れるファイルへの操作と確認ダイアログ）／`ImportController`（権限・スキャン・手動追加・バックアップ）／`AuditionController`／`ArtworkLoader`
+- `ui/`：`ShelfList`・`InboxList`・`SheetList`（それぞれ RecyclerView＋DiffUtil。行の組み立ては `*Items.build` の純粋関数）、`Screens.kt`（`Ui.*` 共通パーツとアイコン）、`SheetDragLayout`、`Motion`
+- `playback/`：`PlaybackService` ほか、画面を持たない再生ロジック
+- `data/`：ライブラリ・ストア・スキャナ
+
 ## ビルド（このVM）
 ```bash
 ./build.sh assembleDebug          # ビルド
@@ -33,6 +41,15 @@ ROBORAZZI_RECORD=1 ./build.sh testDebugUnitTest --tests "*ScreenScreenshotTest*"
 - Gradle 8.9 / JDK 21 / in-process、依存はローカルミラー経由（build.sh が面倒を見る）
 - 署名はプロジェクト専用キーストア（`.local/amateur.keystore`、gitignore対象）を debug/release 両方に使用
 - 交付APK: `dist/AmateurMusic_<versionCode>.apk`
+
+## ビルド（build.sh が無い環境：CI・クラウド等）
+```bash
+export ANDROID_HOME=<Android SDK>      # platforms;android-35 / build-tools;35.0.0 / platform-tools。local.properties に sdk.dir=... でも可（コミットしない）
+gradle assembleDebug                   # Gradle 8.9 以上
+AMATEUR_ROBOLECTRIC_ONLINE=1 gradle testDebugUnitTest   # Robolectric の android-all を Maven Central から取得
+```
+- `AMATEUR_ROBOLECTRIC_ONLINE=1` を付けない場合は従来どおり（`.local/tmp`・`.local/robolectric-deps` のオフライン jar を使用）
+- `.local/` のキーストアが無い環境では AGP の既定デバッグ署名になる（交付用の署名APKではない）
 
 ## 未検証（実機待ち）
 - 実機での色の見え方・特大再生ボタンの押しやすさ・歌詞スクロール感
