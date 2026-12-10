@@ -80,11 +80,15 @@ class BundlerTest {
         assertTrue(argsQ.any { it.contains("Download") })
         assertTrue(argsQ.any { it.contains("Recordings") })
         assertTrue(argsQ.any { it.contains("SoundRecorder") })
+        // Music is matched as a path prefix, not a loose substring (which
+        // would also catch Android/media/<app>/Music and the like).
+        assertTrue(argsQ.contains("Music/%"))
 
         val (selLegacy, argsLegacy) = MediaStoreScanner.buildSelection(sdkInt = 28)
         assertTrue(selLegacy.contains("OR"))
         assertTrue(argsLegacy.any { it.contains("/Download/") })
         assertTrue(argsLegacy.any { it.contains("/Recordings/") })
+        assertTrue(argsLegacy.contains("%/Music/%"))
     }
 }
 

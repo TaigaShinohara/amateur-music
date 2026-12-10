@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ (API 31+) backup / device-transfer rules. Only the
+     library files (songs, lyrics, prompts, stars, versions, resume point,
+     history) are backed up. Jacket caches, generated samples and imported
+     audio copies are derived data or large files and stay out. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="file" path="amateur-library.json" />
+        <include domain="file" path="amateur-library-state.json" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="file" path="amateur-library.json" />
+        <include domain="file" path="amateur-library-state.json" />
+    </device-transfer>
+</data-extraction-rules>

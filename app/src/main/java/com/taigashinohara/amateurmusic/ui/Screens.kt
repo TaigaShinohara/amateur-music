@@ -827,6 +827,9 @@ object Screens {
         queueEntries: List<QueueEntryView>,
         historyEntries: List<HistoryEntryView>,
         shuffleOn: Boolean,
+        /** Queue ↑/↓ buttons are shown only when list order is play order
+         *  (off while shuffling). */
+        reorderEnabled: Boolean = true,
         /** Player.REPEAT_MODE_OFF / ONE / ALL (0 / 1 / 2). */
         repeatMode: Int,
         speed: Float,
@@ -1227,12 +1230,12 @@ object Screens {
                     val upcoming = if (curIdx > 0) queueEntries.subList(curIdx, queueEntries.size) else queueEntries
                     val played = if (curIdx > 0) queueEntries.subList(0, curIdx) else emptyList()
                     for (e in upcoming) {
-                        col.addView(queueRow(c, e, cb))
+                        col.addView(queueRow(c, e, cb, reorderEnabled))
                     }
                     if (played.isNotEmpty()) {
                         val playedBox = Ui.column(c).apply { visibility = View.GONE }
                         for (e in played) {
-                            playedBox.addView(queueRow(c, e, cb))
+                            playedBox.addView(queueRow(c, e, cb, reorderEnabled))
                         }
                         val toggle = Ui.text(
                             c, "再生済み（${played.size}曲）を表示 ▾", Ui.TYPE_CAPTION, Ui.MUTED, bold = true,
@@ -1378,7 +1381,12 @@ object Screens {
     }
 
     /** One queue row (#13/#14): clickable title block to jump & play + ↑/↓/✕. */
-    private fun queueRow(c: Context, e: QueueEntryView, cb: ScreenCallbacks): View {
+    private fun queueRow(
+        c: Context,
+        e: QueueEntryView,
+        cb: ScreenCallbacks,
+        reorderEnabled: Boolean = true,
+    ): View {
         val row = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1417,8 +1425,10 @@ object Screens {
                 Motion.pressable(this, -1)
                 setOnClickListener { onClick() }
             }
-        row.addView(queueButton("↑") { cb.onQueueMove(e.queueIndex, -1) })
-        row.addView(queueButton("↓") { cb.onQueueMove(e.queueIndex, +1) })
+        if (reorderEnabled) {
+            row.addView(queueButton("↑") { cb.onQueueMove(e.queueIndex, -1) })
+            row.addView(queueButton("↓") { cb.onQueueMove(e.queueIndex, +1) })
+        }
         row.addView(queueButton("✕") { cb.onQueueRemove(e.queueIndex) })
         return row
     }
