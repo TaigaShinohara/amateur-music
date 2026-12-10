@@ -1,7 +1,7 @@
 package com.taigashinohara.amateurmusic.data
 
 /**
- * File-name / metadata based bundling (SPEC_v1). This is classification, not
+ * File-name / metadata based bundling. This is classification, not
  * evaluation: when the bundler cannot decide, the file goes to 入れる instead
  * of being bundled on a guess.
  */

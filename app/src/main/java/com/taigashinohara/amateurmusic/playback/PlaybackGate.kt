@@ -1,17 +1,15 @@
 package com.taigashinohara.amateurmusic.playback
 
 /**
- * The single funnel every play request goes through (v0.6.0).
+ * The single funnel every play request goes through.
  *
- * Why this exists — the field failure it fixes: on a real device the
- * MediaController connection never completed, and every playback entry
- * point silently dropped the user's request when the controller was null
- * (`onPlaySong` guarded with `if (c != null)`, `onTogglePlayPause` called
- * "reconnect" and returned). Worse, the `connecting` flag could stick at
- * true forever — the only place resetting it was inside the connection
- * future's listener, so a future that never completed blocked every retry
- * for the life of the activity. The screen kept showing a song and a
- * stale resume position, so it looked "loaded but won't play".
+ * Why it exists: the MediaController connection can fail to complete, and
+ * a request must never be silently dropped because the controller is null
+ * (nor blocked forever by a `connecting` flag that only the connection
+ * future's listener could reset — a future that never completes would
+ * block every retry for the life of the activity). Otherwise the screen
+ * keeps showing a song and a stale resume position and looks "loaded but
+ * won't play".
  *
  * The gate owns the connection state machine so a play request can never
  * evaporate:

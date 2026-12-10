@@ -94,14 +94,14 @@ class Library(private val dao: LibraryDao) {
 
     /** Import scanned files: known URIs are skipped, the rest are bundled,
      *  sent to a new song, or parked in 入れる when undecidable.
-     *  The whole import is one write batch (OP-10): N files used to mean
+     *  The whole import is one write batch: N files would otherwise mean
      *  N full JSON rewrites (lyrics and prompts included) on the io
-     *  thread the play path also needed. */
+     *  thread the play path also needs. */
     fun importScanned(files: List<ScannedFile>): ImportResult = dao.batched { importScannedNow(files) }
 
     private fun importScannedNow(files: List<ScannedFile>): ImportResult {
         val snap = snapshot()
-        // Ignored URIs (deleted / discarded by the user, v0.9.0) count as
+        // Ignored URIs (deleted / discarded by the user) count as
         // known: a removal the next scan silently undoes is not a removal.
         val knownUris = snap.songs.flatMap { it.versions.map { v -> v.uri } }.toSet() +
             snap.pending.map { it.uri }.toSet() + dao.ignoredUris()
@@ -224,7 +224,7 @@ class Library(private val dao: LibraryDao) {
         dao.deletePending(pendingId)
     }
 
-    /** Undo a bundle decision (R2-01): take one version off its song and park
+    /** Undo a bundle decision: take one version off its song and park
      *  it back in 入れる as a pending item, so the user can re-bundle it onto
      *  another song or make it a new song — the CONCEPT_v2 promise
      *  「誤束ねは『入れる』で外せる」. If it was the song's last version, the
@@ -262,7 +262,7 @@ class Library(private val dao: LibraryDao) {
     }
 
     /**
-     * Minimal audit F16: the bundled samples exist so the first run is
+     * The bundled samples exist so the first run is
      * not empty — once a real (non-sample) song has arrived, they retire
      * from the shelf, the inbox and the resume point instead of sitting
      * among the user's own songs forever and blurring the 見分け the app
@@ -333,7 +333,7 @@ class Library(private val dao: LibraryDao) {
     }
 
     /**
-     * Rename a song (baseline check #24): the title was derived from the
+     * Rename a song: the title was derived from the
      * file name at import and could never be fixed in-app, which directly
      * weakened the shelf's 見分け. Only the display title changes —
      * [Song.baseKey] stays as-is, because the bundler matches future
@@ -347,7 +347,7 @@ class Library(private val dao: LibraryDao) {
     }
 
     /**
-     * The library's exit door (baseline check #25): remove a song and all
+     * The library's exit door: remove a song and all
      * its versions from the app.
      *
      * Decision (safety side, recorded here as the canonical reasoning):
@@ -361,7 +361,7 @@ class Library(private val dao: LibraryDao) {
      * exactly this before it happens.
      */
     fun deleteSong(songId: String) {
-        // One batch (OP-10): rows + ignore entries + resume/history
+        // One batch: rows + ignore entries + resume/history
         // cleanup land in a single write, not one per version.
         dao.batched {
             val snap = snapshot()
@@ -377,7 +377,7 @@ class Library(private val dao: LibraryDao) {
     }
 
     /**
-     * Discard one inbox item (baseline check #25): the file leaves 入れる
+     * Discard one inbox item: the file leaves 入れる
      * for good. Same rule as [deleteSong] — the real file stays on the
      * device; its URI is ignored so it is not re-imported.
      */
@@ -394,7 +394,7 @@ class Library(private val dao: LibraryDao) {
      *  on the next scan. Returns the number of cleared URIs. */
     fun clearIgnored(): Int = dao.clearIgnoredUris()
 
-    /** Record one play for the history (baseline check #23). */
+    /** Record one play for the history. */
     fun recordPlay(songId: String, versionId: String, atMs: Long) {
         dao.addHistory(HistoryEntity(songId, versionId, atMs))
     }

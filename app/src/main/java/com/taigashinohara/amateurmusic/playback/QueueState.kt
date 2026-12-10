@@ -1,13 +1,11 @@
 package com.taigashinohara.amateurmusic.playback
 
 /**
- * The play queue as a pure model (baseline check #13–#16, v0.9.0).
+ * The play queue as a pure model.
  *
- * Until v0.8.0 the queue existed only inside the player: it could not be
- * shown, edited, or restored after a restart, and it was always built
- * from the whole shelf even while the shelf was filtered. Now the queue
- * is an explicit list of version ids that the host mirrors to the player
- * with primitive ops (add / move / remove) — this class owns the list
+ * The queue is an explicit list of version ids (so it can be shown,
+ * edited and restored after a restart) that the host mirrors to the
+ * player with primitive ops (add / move / remove) — this class owns the list
  * math so every edit can be tested on the JVM, and the ops it returns
  * ([Edit]) tell the host exactly which player primitive to apply, so the
  * model and the player can never drift apart.
@@ -109,7 +107,7 @@ class QueueState {
         return Edit.Move(old, target)
     }
 
-    /** Persistable form for the restart restore (#16). Ids never contain
+    /** Persistable form for the restart restore. Ids never contain
      *  the separator (they are "ver-<uuid>" / sample ids). */
     fun serialize(): String = ids.joinToString(SEPARATOR)
 

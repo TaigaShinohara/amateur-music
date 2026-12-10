@@ -7,8 +7,8 @@ import com.taigashinohara.amateurmusic.data.LibrarySnapshot
 import com.taigashinohara.amateurmusic.data.SongWithVersions
 
 /**
- * The browsable library tree for Android Auto (baseline check #39,
- * v0.9.0), served by PlaybackService as a MediaLibraryService.
+ * The browsable library tree for Android Auto, served by PlaybackService
+ * as a MediaLibraryService.
  *
  * Tree shape (kept deliberately shallow — Auto's distraction rules and
  * this app's minimal structure agree on "few taps to music"):

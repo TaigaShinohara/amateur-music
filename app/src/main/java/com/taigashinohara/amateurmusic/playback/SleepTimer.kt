@@ -32,9 +32,9 @@ object SleepTimer {
     fun label(minutes: Int?): String = when (minutes) {
         null -> "スリープタイマー"
         END_OF_TRACK -> "この曲の終わりで止まる"
-        // Minimal audit W4/R10: the old label re-explained the operation
-        // （タップで変更） every time it was shown. The tappable look and
-        // one cycle through the options teach it; the state alone remains.
+        // The label states the state only; it does not re-explain the
+        // operation (タップで変更) on every display. The tappable look and one
+        // cycle through the options teach it.
         else -> "あと${minutes}分で止まる"
     }
 }

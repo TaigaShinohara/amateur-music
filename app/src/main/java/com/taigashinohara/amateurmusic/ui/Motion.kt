@@ -16,7 +16,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Motion foundation (operability review v1, OP-01/OP-04/OP-05/OP-14).
+ * Motion foundation.
  *
  * Tokens and rules come from the pleasant_motion skill: a movement exists
  * only to carry a meaning (state change / causality / spatial continuity /
@@ -45,7 +45,7 @@ object Motion {
 
     /** True when motion may run: not disabled by tests, and the device
      *  has not asked for reduced motion (animator duration scale 0 —
-     *  OP-14 / gate 8: the final state appears immediately instead). */
+     *  the final state appears immediately instead). */
     fun animationsEnabled(context: Context): Boolean {
         if (testAnimationsDisabled) return false
         val scale = try {
@@ -62,7 +62,7 @@ object Motion {
 
     enum class Haptic { TICK, CONFIRM, LONG_PRESS }
 
-    /** Small tactile answers at the moments a state is decided (OP-05):
+    /** Small tactile answers at the moments a state is decided:
      *  star toggles, chip/segment selection, sheet open/close, and the
      *  long-press that opens the queue menu. Nothing else — haptics on
      *  every tap would be noise, not feedback. */
@@ -81,7 +81,7 @@ object Motion {
     }
 
     /**
-     * Press feedback (OP-04): a foreground ripple clipped to the view's
+     * Press feedback: a foreground ripple clipped to the view's
      * own silhouette, so every tappable element answers the press in the
      * same language. [radiusDp] < 0 draws an oval (round buttons);
      * [onAccent] lightens the ripple for elements sitting on the red

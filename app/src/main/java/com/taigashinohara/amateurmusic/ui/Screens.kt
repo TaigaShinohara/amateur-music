@@ -64,30 +64,30 @@ interface ScreenCallbacks {
     fun onPastePending(item: PendingItem)
     fun onResolvePending(item: PendingItem, targetSongId: String?)
 
-    // v0.9.0 (baseline check): queue, transport and library-exit actions.
-    /** Shelf row long-press: the 次に再生／あとで再生 menu (#15). */
+    // Queue, transport and library-exit actions.
+    /** Shelf row long-press: the 次に再生／あとで再生 menu. */
     fun onSongLongPress(songId: String)
     fun onToggleShuffle()
     fun onToggleRepeat()
-    /** ±seconds seek buttons (#4). */
+    /** ±seconds seek buttons. */
     fun onSeekBy(deltaMs: Long)
-    /** Playback speed cycle button (#5). */
+    /** Playback speed cycle button. */
     fun onSpeedTap()
-    /** In-sheet volume slider (#41): a STREAM_MUSIC level. */
+    /** In-sheet volume slider: a STREAM_MUSIC level. */
     fun onVolumeChange(level: Int)
     /** Player sheet segment: 0 歌詞 / 1 つぎ / 2 生成情報. */
     fun onSheetTab(index: Int)
-    /** Queue row ↑/↓ buttons (#14): move by [delta] (-1 / +1). */
+    /** Queue row ↑/↓ buttons: move by [delta] (-1 / +1). */
     fun onQueueMove(index: Int, delta: Int)
-    /** Queue row ✕ button (#14). */
+    /** Queue row ✕ button. */
     fun onQueueRemove(index: Int)
     /** Queue row body tap: jump & play that item immediately. */
     fun onQueueJump(index: Int)
-    /** Delete the whole song from the app (#25; files stay on device). */
+    /** Delete the whole song from the app (files stay on device). */
     fun onDeleteSong(song: Song)
-    /** Discard an inbox item for good (#25; the file stays on device). */
+    /** Discard an inbox item for good (the file stays on device). */
     fun onDiscardPending(item: PendingItem)
-    /** Crossfade on/off (#8); the service reads the pref live. */
+    /** Crossfade on/off; the service reads the pref live. */
     fun onCrossfadeToggle()
     /** Copy lyrics or prompt text to clipboard with brief toast. */
     fun onCopyText(label: String, text: String)
@@ -95,7 +95,7 @@ interface ScreenCallbacks {
     fun onAuditionPending(item: PendingItem)
 }
 
-/** One queue row as the sheet renders it (#13). */
+/** One queue row as the sheet renders it. */
 data class QueueEntryView(
     val versionId: String,
     val title: String,
@@ -104,7 +104,7 @@ data class QueueEntryView(
     val queueIndex: Int = 0,
 )
 
-/** One play-history row as the sheet renders it (#23). */
+/** One play-history row as the sheet renders it. */
 data class HistoryEntryView(
     val songId: String,
     val title: String,
@@ -114,7 +114,7 @@ data class HistoryEntryView(
 enum class ShelfFilter { RECENT, STARRED, UNHEARD }
 
 /**
- * Apple Music–style design language (v0.2.0 redesign):
+ * Apple Music–style design language:
  * - Accent is Apple Music red (#FA243C); no Apple logos/assets are used.
  * - Light = clean white surfaces, dark = true-black surfaces.
  * - Large bold titles, rounded-square artwork tiles, thin seek bar,
@@ -146,8 +146,8 @@ object Ui {
     var CARD = 0xFFFFFFFF.toInt()
     var SURFACE = 0xFFF2F2F7.toInt() // grouped card / chip track
     var TEXT = 0xFF000000.toInt()
-    // DR-02: light MUTED darkened one step so small gray text meets the
-    // 4.5:1 readability bar (#76767C on white ≈ 4.5:1; was #8A8A8E ≈ 3.4:1).
+    // MUTED is dark enough for small gray text to meet the 4.5:1
+    // readability bar (#76767C on white ≈ 4.5:1).
     var MUTED = 0xFF76767C.toInt()
     // Small red *text* (labels, badges, links): a deeper shade of the same
     // red so 12-13sp text also clears 4.5:1. Filled surfaces and glyph
@@ -156,12 +156,12 @@ object Ui {
     var ACCENT_BG = 0xFFFDECEF.toInt() // pale red tint
     var CHIP = 0xFFF2F2F7.toInt()
     var HAIRLINE = 0xFFE5E5EA.toInt()
-    // DR-06: raised from 90% to ~97% opacity — text scrolling under the bar
-    // no longer shows through as a ghost (dark side raised the same way).
+    // ~97% opaque, so text scrolling under the bar does not show through
+    // as a ghost (the dark side matches).
     var TAB_BAR_BG = 0xF7FFFFFF.toInt() // near-opaque white (blur-like)
     var SCRUB = 0xFF636366.toInt() // seek fill: strong gray, Apple Music scrubber
-    // DR-07: seek *track* color, derived from SCRUB mixed toward BG so it
-    // stays visible on the tinted ambient background (HAIRLINE washes out).
+    // Seek *track* color, derived from SCRUB mixed toward BG so it stays
+    // visible (HAIRLINE would wash out).
     var TRACK = 0xFFC2C2C6.toInt()
     var GRABBER = 0xFFC7C7CC.toInt() // Now Playing sheet grabber pill
     var MINI_BG = 0xF7F2F2F7.toInt() // mini player surface (near-opaque, blur-like)
@@ -200,13 +200,10 @@ object Ui {
             GRABBER = 0xFFC7C7CC.toInt()
             MINI_BG = 0xF7F2F2F7.toInt()
         }
-        // DR-07: track = SCRUB at ~35% strength over BG, visible on both
-        // plain BG and the tinted ambient gradient.
-        // v0.6.0: in dark mode mixing toward the (black) BG crushed the
-        // track to #3D3D3F — on the dark ambient gradient of the field
-        // screenshot the scrubber was a lone white dash with no visible
-        // track. Dark mixes toward black only slightly, keeping a clear
-        // mid-gray line on the tint.
+        // Light: track = SCRUB at ~35% strength over BG. Dark: mixing toward
+        // the (black) BG would crush the track to #3D3D3F and leave the
+        // scrubber a lone white dash, so it mixes toward black only
+        // slightly, keeping a clear mid-gray line.
         TRACK = if (dark) mix(SCRUB, Color.BLACK, 0.30f) else mix(SCRUB, BG, 0.65f)
     }
 
@@ -234,11 +231,11 @@ object Ui {
         text(c, label, 14f, if (selected) Color.WHITE else TEXT, bold = true).apply {
             background = card(c, RADIUS_PILL, if (selected) ACCENT else CHIP)
             setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 8))
-            // DR-03: visual height stays compact, the touch target is 48dp.
+            // Visual height stays compact; the touch target is 48dp.
             minimumHeight = dp(c, 48)
             gravity = Gravity.CENTER
-            // OP-04/OP-05: a chip answers its press (ripple in its own
-            // pill silhouette) and its selection lands with a tick.
+            // A chip answers its press (ripple in its own pill silhouette)
+            // and its selection lands with a tick.
             Motion.pressable(this, RADIUS_PILL, onAccent = selected)
             setOnClickListener { v ->
                 Motion.haptic(v, Motion.Haptic.TICK)
@@ -247,10 +244,9 @@ object Ui {
         }
 
     /**
-     * Artwork palette (v0.4.0): the app has no jacket photos, so tiles stay
-     * color fields — but desaturated, calm tones (UX review R2 note: the old
-     * 8-color rainbow palette was noisy). The screen stays quiet; the red
-     * accent remains the only loud color.
+     * Artwork palette: tiles without an embedded jacket stay color fields,
+     * in desaturated, calm tones. The screen stays quiet; the red accent
+     * remains the only loud color.
      */
     private val ARTWORK_PALETTE = intArrayOf(
         0xFFB45A63.toInt(), // dusty rose
@@ -304,9 +300,8 @@ object Ui {
             layoutParams = LinearLayout.LayoutParams(dp(c, sizeDp), dp(c, sizeDp))
         }
 
-    // The v0.4.0 ambient gradient (artwork color washed over the player
-    // background) was removed in v0.8.0: minimal audit D2 judged it pure
-    // decoration, and the expanded player sheet uses the plain BG.
+    // The expanded player sheet uses the plain BG: an artwork-colored
+    // ambient gradient would be pure decoration.
 
     /** Filled red pill button (primary action). */
     fun primaryButton(c: Context, label: String, onClick: () -> Unit): Button =
@@ -317,10 +312,9 @@ object Ui {
             setTypeface(typeface, Typeface.BOLD)
             background = card(c, RADIUS_PILL, ACCENT)
             setPadding(dp(c, 18), dp(c, 6), dp(c, 18), dp(c, 6))
-            minimumHeight = dp(c, 48) // DR-03 touch target
-            // OP-04: the custom background had cost the button its
-            // platform press state; the shared foreground ripple
-            // restores the answer (light ripple on the red fill).
+            minimumHeight = dp(c, 48) // touch target
+            // The custom background replaces the platform press state; the
+            // shared foreground ripple restores it (light ripple on the red fill).
             Motion.pressable(this, RADIUS_PILL, onAccent = true)
             setOnClickListener { onClick() }
         }
@@ -341,7 +335,7 @@ object Ui {
                 cornerRadius = dp(c, RADIUS_PILL).toFloat()
             }
             setPadding(dp(c, 18), dp(c, 6), dp(c, 18), dp(c, 6))
-            minimumHeight = dp(c, 48) // DR-03 touch target
+            minimumHeight = dp(c, 48) // touch target
             Motion.pressable(this, RADIUS_PILL)
             setOnClickListener { onClick() }
         }
@@ -365,7 +359,7 @@ object Ui {
         return "%d:%02d".format(s / 60, s % 60)
     }
 
-    /** Playback speed label (#5): "1.0" / "0.75" / "1.25" — whole speeds
+    /** Playback speed label: "1.0" / "0.75" / "1.25" — whole speeds
      *  keep their ".0" so the cycle reads as one family of values. */
     fun formatSpeed(speed: Float): String =
         if (speed == speed.toInt().toFloat()) "${speed.toInt()}.0" else speed.toString()
@@ -379,7 +373,7 @@ object Ui {
 
 /**
  * Shuffle icon (two crossing arrows), drawn with paths like the skip
- * icons so it renders identically everywhere (v0.9.0, #6).
+ * icons so it renders identically everywhere.
  */
 class ShuffleDrawable(private val color: Int) : Drawable() {
     override fun draw(canvas: Canvas) {
@@ -442,7 +436,7 @@ class ShuffleDrawable(private val color: Int) : Drawable() {
 
 /**
  * Repeat icon (two arcs chasing each other), drawn with paths like the
- * skip icons (v0.9.0, #7). Repeat-one adds a small "1" in the middle.
+ * skip icons. Repeat-one adds a small "1" in the middle.
  */
 class RepeatDrawable(private val color: Int, private val one: Boolean) : Drawable() {
     override fun draw(canvas: Canvas) {

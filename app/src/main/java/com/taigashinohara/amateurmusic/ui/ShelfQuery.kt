@@ -6,9 +6,8 @@ import com.taigashinohara.amateurmusic.data.SongWithVersions
 import java.text.Collator
 import java.util.Locale
 
-/** Shelf ordering (baseline check #20, v0.9.0). Until v0.8.0 the shelf
- *  was fixed to newest-first; the date axis stays the default because
- *  the shelf's 見分け is built on it (CONCEPT_v2), the rest are options. */
+/** Shelf ordering. The date axis (newest first) is the default because
+ *  the shelf's 見分け is built on it; the rest are options. */
 enum class ShelfSort(val label: String) {
     NEWEST("新しい順"),
     OLDEST("古い順"),
@@ -25,9 +24,8 @@ enum class ShelfSort(val label: String) {
 /**
  * The one definition of "the songs the shelf is showing right now":
  * filter chip → search query → sort. Both the shelf screen AND the
- * playback queue are built from this list (baseline check §2-B: through
- * v0.8.0 the queue always walked the whole shelf even while the shelf
- * was filtered — the list you see is the list that plays).
+ * playback queue are built from this list: the list you see is the list
+ * that plays, even while the shelf is filtered.
  *
  * Pure (no Android types) so the combination rules are unit-testable.
  */

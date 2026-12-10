@@ -8,18 +8,17 @@ import android.net.Uri
 import java.io.File
 
 /**
- * Embedded jacket pictures (baseline check #35, v0.9.0).
+ * Embedded jacket pictures.
  *
  * Generated files (Suno downloads etc.) often carry a jacket image in
- * their tags, but through v0.8.0 the app never read it: the in-app tile
- * was a generated color field, and — the actual gap — the media
- * notification and lock screen showed no artwork at all because the
- * MediaItem metadata had no picture.
+ * their tags. Without reading it the in-app tile is a generated color
+ * field and the media notification and lock screen show no artwork,
+ * because the MediaItem metadata would carry no picture.
  *
  * Extraction goes through MediaMetadataRetriever once per version and
  * the bytes are cached under filesDir/artwork/, so the retriever cost is
  * paid a single time. All functions are safe to fail: no picture (or an
- * unreadable file) simply means the color tile stays, exactly as before.
+ * unreadable file) simply means the color tile stays.
  */
 object EmbeddedArtwork {
 

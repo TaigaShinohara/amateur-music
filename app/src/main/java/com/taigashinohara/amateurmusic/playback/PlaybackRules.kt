@@ -4,8 +4,7 @@ package com.taigashinohara.amateurmusic.playback
  * Pure position rules for playback, kept separate from the player so they
  * can be unit-tested on the JVM (no real ExoPlayer exists there).
  *
- * Both rules exist because of real failure modes found in the v0.5.0
- * playback audit:
+ * Both rules exist because of real failure modes:
  * - A track that played to the end left its resume point at the very end,
  *   so the next play started at the end and finished instantly.
  * - Switching versions mid-track carried the old position into a shorter
@@ -72,7 +71,7 @@ object PlaybackRules {
     )
 
     /**
-     * Target of a ±seconds seek (baseline check #4, v0.9.0): the position
+     * Target of a ±seconds seek: the position
      * shifted by [deltaMs], clamped into the track — never before 0 and
      * never at/past the end (seeking onto the very end reads as "the
      * player stopped", the same trap as [switchPosition]).

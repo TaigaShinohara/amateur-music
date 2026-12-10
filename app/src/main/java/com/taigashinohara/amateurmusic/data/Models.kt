@@ -52,8 +52,8 @@ data class ResumePoint(
     val positionMs: Long,
 )
 
-/** One entry of the play history (baseline check #23): newest first in
- *  the snapshot, capped in the store. */
+/** One entry of the play history (newest first in the snapshot,
+ *  capped in the store). */
 data class PlayHistoryEntry(
     val songId: String,
     val versionId: String,
