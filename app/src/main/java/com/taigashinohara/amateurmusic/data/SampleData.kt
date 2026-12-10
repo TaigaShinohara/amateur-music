@@ -21,10 +21,16 @@ object SampleData {
     const val SAMPLE_PENDING_PREFIX = "pen-sample-"
     const val SAMPLE_VERSION_PREFIX = "ver-sample-"
 
+    /** The sample rows' dates are relative to this clock. Production uses
+     *  the wall clock; tests pin it so screenshots do not depend on the
+     *  day they run. */
+    @Volatile
+    var clock: () -> Long = { System.currentTimeMillis() }
+
     fun seedIfEmpty(context: Context, library: Library) {
         if (!library.isEmpty()) return
         val dir = File(context.filesDir, "samples").apply { mkdirs() }
-        val now = System.currentTimeMillis()
+        val now = clock()
         val day = 86_400_000L
 
         fun tone(name: String, freq: Double, seconds: Int): File {

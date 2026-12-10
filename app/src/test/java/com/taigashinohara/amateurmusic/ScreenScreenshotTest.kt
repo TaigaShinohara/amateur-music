@@ -42,6 +42,10 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [35], qualifiers = "w393dp-h915dp")
 class ScreenScreenshotTest {
 
+    private companion object {
+        const val FIXED_NOW_MS = 1_796_871_600_000L
+    }
+
     private val shotOptions = RoborazziOptions(
         compareOptions = RoborazziOptions.CompareOptions(changeThreshold = 0.02f),
     )
@@ -92,6 +96,9 @@ class ScreenScreenshotTest {
         // mini player and the padding are always at their final state
         // when a screenshot is taken, never mid-flight.
         com.taigashinohara.amateurmusic.ui.Motion.testAnimationsDisabled = true
+        // The sample rows' dates are relative to "now"; pin it (2026-12-10
+        // 12:00 JST) so the goldens do not change with the day of the run.
+        com.taigashinohara.amateurmusic.data.SampleData.clock = { FIXED_NOW_MS }
         RuntimeEnvironment.getApplication()
             .getSharedPreferences("amateur", Context.MODE_PRIVATE)
             .edit().putBoolean("permissionAsked", permissionAsked).apply()
