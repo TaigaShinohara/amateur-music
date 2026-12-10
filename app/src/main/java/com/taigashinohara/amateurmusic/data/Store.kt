@@ -6,7 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /*
- * Storage note: SPEC_v1 names Room for the on-device store. Room 2.6.1's
+ * Storage note: the spec names Room for the on-device store. Room 2.6.1's
  * annotation processor cannot read Kotlin 2.4 metadata in this build
  * environment (kotlinx-metadata max 2.0.0), so the same LibraryDao contract
  * is implemented here directly: all data stays on the device, under
@@ -92,7 +92,7 @@ interface LibraryDao {
     fun clearResume()
     fun songCount(): Int
 
-    /** Play history, newest first (baseline check #23). */
+    /** Play history, newest first. */
     fun history(): List<HistoryEntity>
 
     /** Prepends one play; consecutive plays of the same song collapse
@@ -100,7 +100,7 @@ interface LibraryDao {
     fun addHistory(entry: HistoryEntity)
     fun clearHistoryForSong(songId: String)
 
-    /** URIs the user removed from the app (delete / discard, v0.9.0):
+    /** URIs the user removed from the app (delete / discard):
      *  the importer must never bring them back. The real files are NOT
      *  deleted — see Library.deleteSong for the reasoning. */
     fun ignoredUris(): Set<String>

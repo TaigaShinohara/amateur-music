@@ -34,9 +34,9 @@ import java.util.concurrent.Executors
 
 /**
  * Background playback through a media session: lock-screen / earphone
- * controls and the media notification all come from this session
- * (SPEC_v1 合格ライン). It is a MediaLibraryService: the same session also
- * serves the browsable tree Android Auto needs (see [LibraryTree]).
+ * controls and the media notification all come from this session. It is
+ * a MediaLibraryService: the same session also serves the browsable
+ * tree Android Auto needs (see [LibraryTree]).
  *
  * Everything that must keep working while the activity is gone lives here,
  * because playback outlives the screen:
@@ -61,7 +61,7 @@ class PlaybackService : MediaLibraryService() {
     private var artworkRefreshId: String? = null
     private var artworkRefreshUntil = 0L
 
-    // ---- crossfade (#8): a fade-through at track boundaries ----
+    // ---- crossfade: a fade-through at track boundaries ----
     // A true overlap crossfade needs two live players; with one playlist
     // player the honest equivalent is: fade the ending track out over
     // its last seconds, fade the next one in. Driven by a light poll on
@@ -71,10 +71,9 @@ class PlaybackService : MediaLibraryService() {
     private var fadeStep: Runnable? = null
     private var fadeOutStartedForIndex = -1
 
-    // OP-12: the poll exists only while it can possibly act — playing
-    // with crossfade on. Through v0.9.0 it ran every 200ms for the
-    // service's whole life (paused, crossfade off, nothing loaded),
-    // waking the main thread to decide "nothing to do" forever.
+    // The poll exists only while it can possibly act — playing with
+    // crossfade on — so a paused / crossfade-off / empty service does not
+    // wake the main thread just to decide "nothing to do".
     private var pollRunning = false
 
     private val crossfadePoll = object : Runnable {
@@ -126,7 +125,7 @@ class PlaybackService : MediaLibraryService() {
             } else {
                 // A pause must never leave the volume faded down: the
                 // next play would start silent. And a paused player
-                // needs no poll (OP-12).
+                // needs no poll.
                 stopCrossfadePoll()
                 cancelFade()
                 player?.volume = 1f
@@ -178,7 +177,7 @@ class PlaybackService : MediaLibraryService() {
                 val pl = player ?: return
                 step++
                 val t = (step.toFloat() / steps).coerceAtMost(1f)
-                // OP-12: smoothstep easing instead of a linear ramp —
+                // Smoothstep easing instead of a linear ramp —
                 // at 50ms steps the volume curve bends at both ends
                 // (slow-fast-slow), so the ear hears a fade, not a
                 // staircase of 30 equal notches.
@@ -200,28 +199,44 @@ class PlaybackService : MediaLibraryService() {
         fadeStep = null
     }
 
-    // ---- Android Auto library tree (#39) ----
+    // ---- Android Auto library tree ----
 
     /** A fresh snapshot per call from the shared store, so the car always
      *  sees the library as the phone last wrote it. */
     private fun freshSnapshot() = library.snapshot()
+
+    private fun mayBrowse(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
+        ControllerPolicy.mayBrowse(
+            ControllerPolicy.Caller(
+                packageName = controller.packageName,
+                isTrusted = controller.isTrusted,
+                isMediaNotificationController = session.isMediaNotificationController(controller),
+                isAutomotiveController = session.isAutomotiveController(controller),
+                isAutoCompanionController = session.isAutoCompanionController(controller),
+            ),
+            packageName,
+        )
+
+    private fun <T : Any> browseDenied(): ListenableFuture<LibraryResult<T>> =
+        Futures.immediateFuture(
+            LibraryResult.ofError<T>(LibraryResult.RESULT_ERROR_PERMISSION_DENIED)
+        )
 
     private val libraryCallback = object : MediaLibrarySession.Callback {
         override fun onConnect(
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult {
-            val caller = ControllerPolicy.Caller(
-                packageName = controller.packageName,
-                isTrusted = controller.isTrusted,
-                isMediaNotificationController = session.isMediaNotificationController(controller),
-                isAutomotiveController = session.isAutomotiveController(controller),
-                isAutoCompanionController = session.isAutoCompanionController(controller),
-            )
-            if (!ControllerPolicy.isAllowed(caller, packageName)) {
-                return MediaSession.ConnectionResult.reject()
+            // Playback control and now-playing metadata are open to every
+            // controller (see ControllerPolicy); only library browsing and
+            // the app's own commands are narrowed.
+            val browse = mayBrowse(session, controller)
+            val base = if (browse) {
+                MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+            } else {
+                MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
             }
-            val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+            val commands = base
                 .buildUpon()
                 .apply {
                     if (ControllerPolicy.mayUseCustomCommands(controller.packageName, packageName)) {
@@ -262,7 +277,8 @@ class PlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<MediaItem>> =
-            Futures.immediateFuture(LibraryResult.ofItem(LibraryTree.rootItem(), params))
+            if (!mayBrowse(session, controller)) browseDenied()
+            else Futures.immediateFuture(LibraryResult.ofItem(LibraryTree.rootItem(), params))
 
         override fun onGetChildren(
             session: MediaLibrarySession,
@@ -272,6 +288,7 @@ class PlaybackService : MediaLibraryService() {
             pageSize: Int,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            if (!mayBrowse(session, controller)) return browseDenied()
             val all = LibraryTree.children(parentId, freshSnapshot())
                 ?: return Futures.immediateFuture(
                     LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
@@ -288,6 +305,7 @@ class PlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
             mediaId: String,
         ): ListenableFuture<LibraryResult<MediaItem>> {
+            if (!mayBrowse(session, controller)) return browseDenied()
             val item = LibraryTree.item(mediaId, freshSnapshot())
                 ?: return Futures.immediateFuture(
                     LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
@@ -339,7 +357,7 @@ class PlaybackService : MediaLibraryService() {
                 /* handleAudioFocus = */ true,
             )
             .setHandleAudioBecomingNoisy(true)
-            // Playback audit PB-06: local files are decoded on the CPU, so
+            // Local files are decoded on the CPU, so
             // without a wake lock the device can suspend mid-song with the
             // screen off and playback stalls. WAKE_MODE_LOCAL keeps the CPU
             // awake while playing (needs the WAKE_LOCK permission, declared
@@ -633,7 +651,7 @@ class PlaybackService : MediaLibraryService() {
     companion object {
         /** Fade length at track boundaries when crossfade is on. */
         const val CROSSFADE_MS = 3_000L
-        /** OP-12: 50ms steps (was 100ms) under a smoothstep curve. */
+        /** 50ms steps under a smoothstep curve. */
         private const val CROSSFADE_STEP_MS = 50L
         private const val CROSSFADE_POLL_MS = 200L
 

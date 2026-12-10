@@ -4,7 +4,7 @@ package com.taigashinohara.amateurmusic.playback
 data class LrcLine(val timeMs: Long, val text: String)
 
 /**
- * LRC (timed lyrics) support (baseline check #36, v0.9.0).
+ * LRC (timed lyrics) support.
  *
  * Pasted lyrics normally carry no timing, and then there is nothing to
  * sync to — the sheet keeps showing them as static text. But when the

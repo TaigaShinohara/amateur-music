@@ -4,10 +4,9 @@ import android.graphics.Bitmap
 import android.util.LruCache
 
 /**
- * In-memory jacket bitmaps, bounded. The activity used to keep every
- * decoded jacket of the session in an unbounded map; with a few hundred
- * songs of 3000px art that is an out-of-memory crash waiting to happen.
- * The budget is a fraction of the app's heap; least-recently-used pictures
+ * In-memory jacket bitmaps, bounded: an unbounded map of every decoded
+ * jacket of the session would, with a few hundred songs of 3000px art,
+ * be an out-of-memory crash waiting to happen. The budget is a fraction of the app's heap; least-recently-used pictures
  * are dropped (they reload from the disk cache on demand).
  */
 class ArtworkCache(maxBytes: Int = defaultBudget()) {

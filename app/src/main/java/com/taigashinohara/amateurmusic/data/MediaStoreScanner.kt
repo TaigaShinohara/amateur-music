@@ -13,7 +13,7 @@ import java.io.FileNotFoundException
  *  scan must never be read as "everything was deleted". */
 data class ScanOutcome(val files: List<ScannedFile>, val complete: Boolean)
 
-/** Finds audio files in Downloads, voice-recording folders and Music through MediaStore (SPEC_v1 取り込み). */
+/** Finds audio files in Downloads, voice-recording folders and Music through MediaStore. */
 object MediaStoreScanner {
 
     val audioCollection: Uri

@@ -5,12 +5,11 @@ package com.taigashinohara.amateurmusic.playback
  * and the local fallback player (an ExoPlayer held by the activity), and
  * owns the one-way switch between them.
  *
- * Why this exists (v0.7.0): the session connection can fail on a real
- * device for reasons outside the play funnel's control — through v0.6.0
- * it failed deterministically because the manifest declared the wrong
- * service action, so Media3's SessionToken constructor threw before any
- * binding happened. A music player whose only path is the session has a
- * single point of total failure. When the session is unavailable for
+ * Why it exists: the session connection can fail on a real device for
+ * reasons outside the play funnel's control (for example a manifest whose
+ * service action is wrong makes Media3's SessionToken constructor throw
+ * before any binding happens). A music player whose only path is the
+ * session has a single point of total failure. When the session is unavailable for
  * good, playback falls back to a local player so the song still plays;
  * the honest trade-off is that background playback and lock-screen
  * controls are unavailable while the fallback is active (the activity
