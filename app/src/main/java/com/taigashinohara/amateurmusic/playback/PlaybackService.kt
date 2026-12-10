@@ -206,22 +206,36 @@ class PlaybackService : MediaLibraryService() {
      *  sees the library as the phone last wrote it. */
     private fun freshSnapshot() = library.snapshot()
 
-    private val libraryCallback = object : MediaLibrarySession.Callback {
-        override fun onConnect(
-            session: MediaSession,
-            controller: MediaSession.ControllerInfo,
-        ): MediaSession.ConnectionResult {
-            val caller = ControllerPolicy.Caller(
+    private fun mayBrowse(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
+        ControllerPolicy.mayBrowse(
+            ControllerPolicy.Caller(
                 packageName = controller.packageName,
                 isTrusted = controller.isTrusted,
                 isMediaNotificationController = session.isMediaNotificationController(controller),
                 isAutomotiveController = session.isAutomotiveController(controller),
                 isAutoCompanionController = session.isAutoCompanionController(controller),
-            )
-            if (!ControllerPolicy.isAllowed(caller, packageName)) {
-                return MediaSession.ConnectionResult.reject()
+            ),
+            packageName,
+        )
+
+    private fun <T> browseDenied(): ListenableFuture<LibraryResult<T>> =
+        Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_PERMISSION_DENIED))
+
+    private val libraryCallback = object : MediaLibrarySession.Callback {
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult {
+            // Playback control and now-playing metadata are open to every
+            // controller (see ControllerPolicy); only library browsing and
+            // the app's own commands are narrowed.
+            val browse = mayBrowse(session, controller)
+            val base = if (browse) {
+                MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+            } else {
+                MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
             }
-            val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+            val commands = base
                 .buildUpon()
                 .apply {
                     if (ControllerPolicy.mayUseCustomCommands(controller.packageName, packageName)) {
@@ -262,7 +276,8 @@ class PlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<MediaItem>> =
-            Futures.immediateFuture(LibraryResult.ofItem(LibraryTree.rootItem(), params))
+            if (!mayBrowse(session, controller)) browseDenied()
+            else Futures.immediateFuture(LibraryResult.ofItem(LibraryTree.rootItem(), params))
 
         override fun onGetChildren(
             session: MediaLibrarySession,
@@ -272,6 +287,7 @@ class PlaybackService : MediaLibraryService() {
             pageSize: Int,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            if (!mayBrowse(session, controller)) return browseDenied()
             val all = LibraryTree.children(parentId, freshSnapshot())
                 ?: return Futures.immediateFuture(
                     LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
@@ -288,6 +304,7 @@ class PlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
             mediaId: String,
         ): ListenableFuture<LibraryResult<MediaItem>> {
+            if (!mayBrowse(session, controller)) return browseDenied()
             val item = LibraryTree.item(mediaId, freshSnapshot())
                 ?: return Futures.immediateFuture(
                     LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)

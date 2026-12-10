@@ -1,12 +1,22 @@
 package com.taigashinohara.amateurmusic.playback
 
 /**
- * Which controllers may connect to the playback session. The default of
- * Media3 is "everyone"; a session that can be driven by any installed app
- * would let it start, stop and read the library's song list. The app
- * itself, the system's media UI (notification, lock screen, Bluetooth /
- * headset buttons arrive as trusted controllers) and Android Auto are
- * allowed; anything else is refused.
+ * What each controller that connects to the playback session may do.
+ *
+ * - Playback control (the standard Player commands) and now-playing
+ *   metadata: open to every controller, like Media3's default and like
+ *   other music apps. Earphone buttons, Bluetooth, lock screen, watches,
+ *   car units and assistants arrive under vendor-specific package names
+ *   that cannot be listed exhaustively; refusing an unknown one would make
+ *   the player silently stop responding, which is worse than exposing the
+ *   current title.
+ * - Browsing the library tree (root / children / item): the full song list
+ *   (titles, artists, versions) is more than "what is playing". It is open
+ *   to the app itself, system-trusted controllers, the media notification,
+ *   Android Auto and a few known system / companion packages. An unknown
+ *   package may still play and read now-playing, just not walk the library.
+ *   Playback does not depend on browsing.
+ * - App-specific custom commands (sleep timer): the app itself only.
  */
 object ControllerPolicy {
 
@@ -21,8 +31,9 @@ object ControllerPolicy {
         val isAutoCompanionController: Boolean,
     )
 
-    /** System / Google packages that front the session without being
-     *  flagged by the checks above on every Android version. */
+    /** System / Google packages that front the session and may browse even
+     *  where the checks on [Caller] do not flag them on every Android
+     *  version (Bluetooth AVRCP browsing, assistants, Wear OS, Auto). */
     private val knownSystemPackages = setOf(
         "android",
         "com.android.systemui",
@@ -31,9 +42,12 @@ object ControllerPolicy {
         "com.google.android.carassistant",
         "com.google.android.googlequicksearchbox",
         "com.google.android.autosimulator",
+        "com.google.android.wearable.app",
     )
 
-    fun isAllowed(caller: Caller, ownPackage: String): Boolean =
+    /** Library browsing (onGetLibraryRoot / onGetChildren / onGetItem /
+     *  search): the app, system-trusted controllers, Auto and system packages. */
+    fun mayBrowse(caller: Caller, ownPackage: String): Boolean =
         caller.packageName == ownPackage ||
             caller.isTrusted ||
             caller.isMediaNotificationController ||

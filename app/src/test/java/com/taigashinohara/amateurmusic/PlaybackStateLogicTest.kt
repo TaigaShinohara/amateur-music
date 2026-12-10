@@ -108,21 +108,29 @@ class PlaybackStateLogicTest {
     private val own = "com.taigashinohara.amateurmusic"
 
     @Test
-    fun theAppSystemUiAndAutoMayConnect() {
-        assertTrue(ControllerPolicy.isAllowed(caller(own), own))
-        assertTrue(ControllerPolicy.isAllowed(caller("x.y", notification = true), own))
-        assertTrue(ControllerPolicy.isAllowed(caller("x.y", trusted = true), own))
-        assertTrue(ControllerPolicy.isAllowed(caller("x.y", companion = true), own))
-        assertTrue(ControllerPolicy.isAllowed(caller("x.y", automotive = true), own))
-        assertTrue(ControllerPolicy.isAllowed(caller("com.android.systemui"), own))
-        assertTrue(ControllerPolicy.isAllowed(caller("com.google.android.projection.gearhead"), own))
+    fun theAppSystemUiAndAutoMayBrowse() {
+        assertTrue(ControllerPolicy.mayBrowse(caller(own), own))
+        assertTrue(ControllerPolicy.mayBrowse(caller("x.y", notification = true), own))
+        assertTrue(ControllerPolicy.mayBrowse(caller("x.y", trusted = true), own))
+        assertTrue(ControllerPolicy.mayBrowse(caller("x.y", companion = true), own))
+        assertTrue(ControllerPolicy.mayBrowse(caller("x.y", automotive = true), own))
+        assertTrue(ControllerPolicy.mayBrowse(caller("com.android.systemui"), own))
+        assertTrue(ControllerPolicy.mayBrowse(caller("com.android.bluetooth"), own))
+        assertTrue(ControllerPolicy.mayBrowse(caller("com.google.android.projection.gearhead"), own))
     }
 
     @Test
-    fun anArbitraryInstalledAppIsRefused() {
-        assertFalse(ControllerPolicy.isAllowed(caller("com.evil.app"), own))
+    fun anUnknownPackageMayNotBrowseTheLibrary() {
+        assertFalse(ControllerPolicy.mayBrowse(caller("com.vendor.unknown.bt"), own))
+        assertFalse(ControllerPolicy.mayBrowse(caller("com.evil.app"), own))
         // A look-alike package must not pass as the app itself.
-        assertFalse(ControllerPolicy.isAllowed(caller("$own.fake"), own))
+        assertFalse(ControllerPolicy.mayBrowse(caller("$own.fake"), own))
+    }
+
+    @Test
+    fun anUnknownPackageNeverGetsAppCommands() {
+        assertFalse(ControllerPolicy.mayUseCustomCommands("com.vendor.unknown.bt", own))
+        assertFalse(ControllerPolicy.mayUseCustomCommands("$own.fake", own))
     }
 
     @Test
