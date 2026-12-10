@@ -84,16 +84,22 @@ tasks.withType<Test>().configureEach {
     // java.io.tmpdir; /tmp is a 512MB tmpfs in this VM and fills up mid-run
     // ("No space left on device" -> UnsatisfiedLinkError). Use the project's
     // disk-backed tmp instead (see ~/workspace/tools/ANDROID_BUILD_NOTES.md).
-    val diskTmp = rootProject.file(".local/tmp")
-    doFirst { diskTmp.mkdirs() }
-    systemProperty("java.io.tmpdir", diskTmp.absolutePath)
-    // Robolectric resolves its android-all runtime at test time; the test JVM
-    // has no usable network here, so use the pre-downloaded jars (offline).
-    systemProperty("robolectric.offline", "true")
-    systemProperty(
-        "robolectric.dependency.dir",
-        rootProject.file(".local/robolectric-deps").absolutePath,
-    )
+    // AMATEUR_ROBOLECTRIC_ONLINE=1 (CI / any machine with normal network):
+    // keep the default tmpdir and let Robolectric download android-all from
+    // Maven Central. Unset (the author's VM): disk-backed tmp + offline jars.
+    val robolectricOnline = System.getenv("AMATEUR_ROBOLECTRIC_ONLINE") == "1"
+    if (!robolectricOnline) {
+        val diskTmp = rootProject.file(".local/tmp")
+        doFirst { diskTmp.mkdirs() }
+        systemProperty("java.io.tmpdir", diskTmp.absolutePath)
+        // Robolectric resolves its android-all runtime at test time; the test
+        // JVM has no usable network here, so use the pre-downloaded jars.
+        systemProperty("robolectric.offline", "true")
+        systemProperty(
+            "robolectric.dependency.dir",
+            rootProject.file(".local/robolectric-deps").absolutePath,
+        )
+    }
     systemProperty("user.timezone", "Asia/Tokyo")
     val record = System.getenv("ROBORAZZI_RECORD") == "1"
     systemProperty("roborazzi.test.record", record.toString())
