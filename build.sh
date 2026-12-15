@@ -1,7 +1,10 @@
 #!/bin/bash
-# AmateurMusic build helper for this VM (see ~/workspace/tools/ANDROID_BUILD_NOTES.md):
-# local curl-backed mirror + IPv4 + in-process Gradle 8.9, serialized through
-# the global build lock. Self-wraps: do NOT wrap again from outside.
+# AmateurMusic build helper for the author's VM (see ~/workspace/tools/ANDROID_BUILD_NOTES.md):
+# local curl-backed mirror + IPv4 + in-process Gradle from the wrapper
+# (Gradle 9.9.4). Serialized through the global build lock.
+# Self-wraps: do NOT wrap again from outside.
+# The first ./gradlew run downloads the Gradle distribution from
+# services.gradle.org. Signing keys stay in .local/ and are not created here.
 set -e
 cd "$(dirname "$0")"
 export AMATEUR_LOCAL_MIRROR=1
@@ -16,5 +19,5 @@ if ! curl -s -o /dev/null --max-time 3 http://127.0.0.1:18080/central/; then
   sleep 1
 fi
 exec ~/workspace/tools/with-build-lock.sh \
-  ~/workspace/tools/gradle-8.9/bin/gradle "$@" \
+  ./gradlew "$@" \
   -Dorg.gradle.daemon=false -Pkotlin.compiler.execution.strategy=in-process --max-workers=1

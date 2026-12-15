@@ -23,22 +23,20 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      # platforms;android-35 / build-tools;35.0.0 を入れる（ライセンス承認込み）。
+      # platforms;android-37.2 / build-tools;37.0.0 を入れる（ライセンス承認込み）。
       - uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0"
 
-      # リポジトリに Gradle Wrapper が無いので Gradle 本体を指定する。
+      # Gradle の版はリポジトリの Wrapper（gradle/wrapper）が正本。
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
 
       # .local/（署名鍵）は CI には無い → デバッグ署名のまま通る分岐を使う。
       - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Unit tests
-        run: gradle testDebugUnitTest --no-daemon --stacktrace
+        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
 
       - name: Upload test reports
         if: failure()
