@@ -76,6 +76,22 @@ class ScreenScreenshotTest {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
+    /** The sheet list only builds rows that are on screen. Walk every row
+     *  so an assertion can see text that sits below the first viewport
+     *  (the player header grew in v0.14, which pushed the info block down). */
+    private fun sheetTexts(activity: MainActivity): List<String> {
+        val frame = activity.window.decorView.findViewWithTag<ViewGroup>("sheetframe")
+        val rv = frame.getChildAt(0) as androidx.recyclerview.widget.RecyclerView
+        val seen = linkedSetOf<String>()
+        val count = rv.adapter!!.itemCount
+        for (i in 0 until count) {
+            rv.scrollToPosition(i)
+            shadowOf(Looper.getMainLooper()).idle()
+            seen += allTexts(activity.window.decorView)
+        }
+        return seen.toList()
+    }
+
     /** Gives a detached list a real viewport and runs its layout pass, so
      *  its row views exist (a RecyclerView creates rows only when laid out). */
     private fun layoutNow(v: View, widthDp: Int = 393, heightDp: Int = 915) {
@@ -298,12 +314,13 @@ class ScreenScreenshotTest {
         assertTrue("prompt segment exists", promptSeg != null)
         promptSeg!!.performClick()
         shadowOf(Looper.getMainLooper()).idle()
-        texts = allTexts(activity.window.decorView)
-        assertTrue("prompt body has the date made", texts.any { it.contains("作った日") })
+        val promptTexts = sheetTexts(activity)
+        assertTrue("prompt body has the date made", promptTexts.any { it.contains("作った日") })
         assertTrue(
             "no service/model repeat in prompt tab (R2)",
-            texts.none { it.contains("サービス：") || it.contains("モデル：") },
+            promptTexts.none { it.contains("サービス：") || it.contains("モデル：") },
         )
+        scrollSheet(activity, toEnd = false)
         // OP-01: with animations disabled (test/reduced-motion path),
         // the opened sheet rests exactly in place — no residual slide
         // offset on its frame. On a device the same state is where the

@@ -23,6 +23,7 @@ import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongVersion
 import com.taigashinohara.amateurmusic.data.SongWithVersions
 import com.taigashinohara.amateurmusic.playback.LrcLine
+import com.taigashinohara.amateurmusic.playback.SleepTimer
 
 /** Everything the expanded player sheet is drawn from. */
 data class SheetState(
@@ -407,15 +408,16 @@ class SheetList(
         }
         texts.addView(sub)
         row.addView(texts)
-        fun queueButton(label: String): TextView =
+        fun queueButton(label: String, description: String): TextView =
             Ui.text(c, label, Ui.TYPE_BODY, Ui.MUTED, bold = true).apply {
                 gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 44), Ui.dp(c, 48))
+                contentDescription = description
+                layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
                 Motion.pressable(this, -1)
             }
-        val up = queueButton("↑")
-        val down = queueButton("↓")
-        val remove = queueButton("✕")
+        val up = queueButton("↑", "上へ")
+        val down = queueButton("↓", "下へ")
+        val remove = queueButton("✕", "キューから外す")
         row.addView(up)
         row.addView(down)
         row.addView(remove)
@@ -434,7 +436,7 @@ class SheetList(
             Ui.TYPE_CAPTION, Ui.MUTED, bold = true,
         ).apply {
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = Ui.dp(c, 40)
+            minimumHeight = Ui.dp(c, 48)
             setPadding(0, Ui.dp(c, 6), 0, Ui.dp(c, 4))
             Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { togglePlayed() }
@@ -489,11 +491,12 @@ class SheetList(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
             setPadding(0, 0, 0, Ui.dp(c, 4))
-            addView(Ui.text(c, "コピー", Ui.TYPE_CAPTION, Ui.ACCENT_TEXT, bold = true).apply {
+            addView(Ui.text(c, "コピー", Ui.TYPE_CAPTION, Ui.MUTED, bold = true).apply {
                 gravity = Gravity.CENTER
-                minimumHeight = Ui.dp(c, 36)
+                // Lyrics are the hero of this block. Copy is a tool, so it
+                // stays in the quiet text color. The target is still 48dp.
+                minimumHeight = Ui.dp(c, 48)
                 setPadding(Ui.dp(c, 12), Ui.dp(c, 4), Ui.dp(c, 12), Ui.dp(c, 4))
-                background = Ui.card(c, Ui.RADIUS_PILL, Ui.ACCENT_BG)
                 Motion.pressable(this, Ui.RADIUS_PILL)
                 setOnClickListener { cb.onCopyText(label, textToCopy) }
             })
@@ -522,7 +525,8 @@ class SheetList(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             tag = "grabber"
-            minimumHeight = Ui.dp(c, 32)
+            contentDescription = "再生画面を閉じる"
+            minimumHeight = Ui.dp(c, 48)
             Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { cb.onClosePlayerSheet() }
         }
@@ -583,9 +587,16 @@ class SheetList(
         header.addView(Ui.text(c, song.title, Ui.TYPE_TITLE, Ui.TEXT, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        header.addView(Ui.text(c, if (song.starred) "★" else "☆", 28f, Ui.ACCENT).apply {
+        header.addView(Ui.text(
+            c,
+            if (song.starred) "★" else "☆",
+            28f,
+            if (song.starred) Ui.ACCENT else Ui.MUTED,
+        ).apply {
             gravity = Gravity.CENTER
+            contentDescription = if (song.starred) "お気に入りを外す" else "お気に入りにする"
             // The star glyph stays 28sp; its touch target is 48dp.
+            // Red only once the song is kept. An empty star is a quiet option.
             layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
             Motion.pressable(this, -1)
             // ★ is a decision ("keep this song"): it lands with the confirm
@@ -710,6 +721,7 @@ class SheetList(
         fun skipButton(forward: Boolean, onClick: () -> Unit): ImageView =
             ImageView(c).apply {
                 setImageDrawable(SkipDrawable(Ui.TEXT, forward))
+                contentDescription = if (forward) "次の曲" else "前の曲"
                 layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 52), Ui.dp(c, 52)).apply {
                     if (forward) marginStart = Ui.dp(c, 14) else marginEnd = Ui.dp(c, 14)
                 }
@@ -723,7 +735,15 @@ class SheetList(
             ImageView(c).apply {
                 setImageDrawable(drawable)
                 this.tag = tag
-                contentDescription = tag
+                contentDescription = when (tag) {
+                    "shuffle" -> if (shuffleOn) "シャッフル、オン" else "シャッフル、オフ"
+                    "repeat" -> when (repeatMode) {
+                        1 -> "リピート、1曲"
+                        2 -> "リピート、すべて"
+                        else -> "リピート、オフ"
+                    }
+                    else -> tag
+                }
                 layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
                 setPadding(Ui.dp(c, 11), Ui.dp(c, 11), Ui.dp(c, 11), Ui.dp(c, 11))
                 Motion.pressable(this, -1)
@@ -764,7 +784,7 @@ class SheetList(
         fun utilityButton(label: String, onClick: () -> Unit): TextView =
             Ui.text(c, label, Ui.TYPE_LABEL, Ui.MUTED, bold = true).apply {
                 gravity = Gravity.CENTER
-                minimumHeight = Ui.dp(c, 44)
+                minimumHeight = Ui.dp(c, 48)
                 setPadding(Ui.dp(c, 14), 0, Ui.dp(c, 14), 0)
                 Motion.pressable(this, Ui.RADIUS_TILE)
                 setOnClickListener { onClick() }
@@ -801,7 +821,7 @@ class SheetList(
             progressBackgroundTintList = ColorStateList.valueOf(Ui.TRACK)
             thumb = null
             splitTrack = false
-            layoutParams = LinearLayout.LayoutParams(0, Ui.dp(c, 40), 1f)
+            layoutParams = LinearLayout.LayoutParams(0, Ui.dp(c, 48), 1f)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (fromUser) cb.onVolumeChange(p)
@@ -814,7 +834,14 @@ class SheetList(
 
         // Sleep timer: directly under the transport, where it is reachable
         // without scrolling.
-        col.addView(Ui.text(c, sleepLabel, 15f, Ui.ACCENT_TEXT, bold = true).apply {
+        val sleepArmed = sleepLabel != SleepTimer.label(null)
+        col.addView(Ui.text(
+            c,
+            sleepLabel,
+            Ui.TYPE_SUB,
+            if (sleepArmed) Ui.ACCENT_TEXT else Ui.MUTED,
+            bold = sleepArmed,
+        ).apply {
             tag = "sleeptimer"
             gravity = Gravity.CENTER
             minimumHeight = Ui.dp(c, 48) // touch target
@@ -901,7 +928,7 @@ class SheetList(
         col.addView(fadeRow)
 
         // Destructive / management links sit cleanly at the bottom.
-        col.addView(Ui.text(c, "バージョンを外す", 13f, Ui.ACCENT_TEXT).apply {
+        col.addView(Ui.text(c, "バージョンを外す", Ui.TYPE_CAPTION, Ui.MUTED).apply {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = Ui.dp(c, 48) // touch target
             setPadding(0, Ui.dp(c, 10), 0, 0)
@@ -909,7 +936,7 @@ class SheetList(
             setOnClickListener { cb.onUnbundleVersion(current) }
         })
 
-        col.addView(Ui.text(c, "この曲を削除", 13f, Ui.ACCENT_TEXT).apply {
+        col.addView(Ui.text(c, "この曲を削除", Ui.TYPE_CAPTION, Ui.MUTED).apply {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = Ui.dp(c, 48) // touch target
             setPadding(0, Ui.dp(c, 4), 0, 0)

@@ -114,6 +114,10 @@ class AppChrome(
                 android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
             )
             tv.text = span
+            tv.contentDescription = when {
+                i == 1 && snap.pending.isNotEmpty() -> "入れる、未確定の曲あり"
+                else -> listOf("棚", "入れる")[i]
+            }
             tv.setTextColor(if (active) Ui.ACCENT else Ui.MUTED)
             tv.setTypeface(tv.typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
         }
