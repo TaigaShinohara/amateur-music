@@ -356,6 +356,7 @@ class ShelfList(
         }
         gearRow.addView(Ui.text(c, "⚙", 24f, Ui.MUTED).apply {
             gravity = Gravity.CENTER
+            contentDescription = "設定"
             layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
             Motion.pressable(this, -1)
             setOnClickListener { cb.onPermissionSettings() }
@@ -468,15 +469,16 @@ class ShelfList(
         }
         texts.addView(snippet)
         row.addView(texts)
-        val badge = Ui.text(c, "", Ui.TYPE_MICRO, Ui.ACCENT_TEXT, bold = true).apply {
-            background = Ui.card(c, Ui.RADIUS_PILL, Ui.ACCENT_BG)
+        val badge = Ui.text(c, "", Ui.TYPE_MICRO, Ui.TEXT, bold = true).apply {
+            // A count, not a choice. Red stays with the selected filter and stars.
+            background = Ui.card(c, Ui.RADIUS_PILL, Ui.SURFACE)
             setPadding(Ui.dp(c, 7), Ui.dp(c, 3), Ui.dp(c, 7), Ui.dp(c, 3))
         }
         row.addView(badge)
         val menu = Ui.text(c, "…", 18f, Ui.MUTED, bold = true).apply {
             gravity = Gravity.CENTER
             contentDescription = "曲メニュー"
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 40), Ui.dp(c, 48))
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
             Motion.pressable(this, -1)
         }
         row.addView(menu)
@@ -626,7 +628,7 @@ class ShelfList(
             if (item.searchOpen) Ui.ACCENT_TEXT else Ui.MUTED, bold = item.searchOpen,
         ).apply {
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = Ui.dp(c, 40)
+            minimumHeight = Ui.dp(c, 48)
             setPadding(0, Ui.dp(c, 6), Ui.dp(c, 8), Ui.dp(c, 6))
             Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { actions.onSearchToggle() }
@@ -638,7 +640,7 @@ class ShelfList(
         row.addView(View(c).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
         row.addView(Ui.text(c, "並び替え：${item.sortLabel} ▾", Ui.TYPE_CAPTION, Ui.MUTED).apply {
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = Ui.dp(c, 40)
+            minimumHeight = Ui.dp(c, 48)
             setPadding(Ui.dp(c, 8), Ui.dp(c, 6), 0, Ui.dp(c, 6))
             Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { actions.onSortTap() }

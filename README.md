@@ -4,6 +4,7 @@
 設計正本: `~/workspace/goals/ai-4/files/`（CONCEPT_v2 / FLOW_v1 / MOCK_v1 / SPEC_v1、いずれも承認済み）
 
 ## 変更履歴（要点）
+- v0.14.0（versionCode 14）：最新の安定版への更新と、見た目の整理（機能の追加・削除なし）。①ビルド環境を更新：Gradle Wrapper 9.9.4（以前は Wrapper 無しで Gradle 8.9）、Android Gradle Plugin 8.7.3→9.5.3、Kotlin 2.4.0→2.5.0、compileSdk 35→37.2 / targetSdk 35→37、build-tools 35.0.0→37.0.0。AndroidX core 1.13.1→1.19.1、activity 1.9.3→1.13.0、recyclerview 1.3.2→1.4.0、coroutines 1.8.1→1.11.0、Media3 1.4.1→1.11.1、Robolectric 4.16.1→4.18.1、Roborazzi 1.40.0→1.82.0。AGP 9 の組み込み Kotlin に合わせ、アプリ側の Kotlin プラグイン指定は外した。②デザイン：赤を「選択・いちばんの操作・いまの状態」だけに限定。空の☆、止まっているスリープタイマー、コピー、件数バッジ、破棄・外す・削除の文字は補助色か本文色へ。押しやすい面積を 48dp に揃えた箇所と、読み上げ用の名前（設定、前の曲、次の曲、シャッフル、リピート、お気に入り、キューの上下）を足した。方針の不足分は `docs/ART_DIRECTION.md` 0.14 に追記。
 - v0.13.0（versionCode 13）：接続制限の見直し・CI追加・整理（機能追加なし）。①再生サービスへの接続制限を緩和：再生操作（Playerの標準コマンド）と再生中メタデータはすべてのコントローラに許可（メーカー独自のBluetooth／イヤホン／ウォッチ／車載機が拒否されて操作不能になるのを避ける）。ライブラリのブラウズ（曲一覧）は自アプリ・システム信頼済み・通知・Android Auto・既知のシステムパッケージのみ、スリープタイマー等のカスタムコマンドは自アプリのみ。②スクリーンショットテストの日付依存を除去（サンプルデータの時計をテストで固定。本番は現在時刻のまま）。③変更履歴的なコメントを「現在の仕様とその理由」へ整理（挙動不変）。④GitHub Actions の CI を追加（push／PRで assembleDebug と testDebugUnitTest）。
 - v0.12.0（versionCode 12）：一覧の差分更新化と MainActivity の責務分割（見た目・操作は v0.11.0 と同じ。内部構造のみ）。①棚・入れる・再生シートの「つぎ」を RecyclerView＋ListAdapter/DiffUtil 化：状態が変わるたびに全部作り直すのをやめ、変わった行だけ更新する。スクロール位置（タブごと）・検索欄のフォーカスとカーソル・大見出しの縮小はそのまま保たれる。1,000曲でも作られる行Viewは画面分程度②MainActivity（約2,650行）を責務ごとのクラスへ分割（約440行に）：再生制御（接続・Gate・フォールバック）／キュー／再生シート／タブバー・ミニプレイヤー／曲への操作とダイアログ／取り込み・権限・バックアップ／試聴／ジャケ読込③v0.11.0 を初めて実ビルド・実テストして検証（ビルド成功・テスト132件合格。コードの修正は不要だった）
 - v0.11.0（versionCode 11）：毎日使える信頼性の底上げ（コードレビュー指摘の一括対応）。①スリープタイマー・続き位置・再生履歴・キューをサービス側へ移管（画面を閉じても正しく止まる／記録される）②ライブラリJSONの破損時は `.corrupt-<日時>` へ退避→`.bak`から復旧、書き込みは tmp→fsync→rename、自動バックアップ有効化、設定から書き出し／読み込み③削除・外す・消えたファイルはその曲のキュー項目だけを除去④「つぎ」をシャッフル順で表示⑤大量曲対策（ID索引・書き込み分離・ジャケットのLRU/縮小デコード・MediaItemにURI参照）⑥取り込み先に Music を追加、消えたファイルの掃除、MediaStore変更のデバウンス、別アーティスト同名曲を誤束ねしない安全策⑦通知・ロック画面のメタデータ拡充、日本語の曲名順、ウィジェットの再生/次へ、セッション接続の許可制
@@ -39,24 +40,28 @@
 ./build.sh testDebugUnitTest      # JVM検証（単体＋状態遷移＋スクリーンショット）
 ROBORAZZI_RECORD=1 ./build.sh testDebugUnitTest --tests "*ScreenScreenshotTest*"  # ゴールデン再記録
 ```
-- Gradle 8.9 / JDK 21 / in-process、依存はローカルミラー経由（build.sh が面倒を見る）
+- Gradle Wrapper 9.9.4 / JDK 21 / in-process、依存はローカルミラー経由（build.sh が面倒を見る）。初回の `./gradlew` は Gradle 本体を services.gradle.org から取得する
 - 署名はプロジェクト専用キーストア（`.local/amateur.keystore`、gitignore対象）を debug/release 両方に使用
 - 交付APK: `dist/AmateurMusic_<versionCode>.apk`
 
 ## ビルド（build.sh が無い環境：CI・クラウド等）
 ```bash
-export ANDROID_HOME=<Android SDK>      # platforms;android-35 / build-tools;35.0.0 / platform-tools。local.properties に sdk.dir=... でも可（コミットしない）
-gradle assembleDebug                   # Gradle 8.9 以上
-AMATEUR_ROBOLECTRIC_ONLINE=1 gradle testDebugUnitTest   # Robolectric の android-all を Maven Central から取得
+export ANDROID_HOME=<Android SDK>      # platforms;android-37.2 / build-tools;37.0.0 / platform-tools。local.properties に sdk.dir=... でも可（コミットしない）
+./gradlew assembleDebug                # 版は gradle/wrapper（Gradle 9.9.4）
+AMATEUR_ROBOLECTRIC_ONLINE=1 ./gradlew testDebugUnitTest   # Robolectric の android-all を Maven Central から取得
 ```
 - `AMATEUR_ROBOLECTRIC_ONLINE=1` を付けない場合は従来どおり（`.local/tmp`・`.local/robolectric-deps` のオフライン jar を使用）
 - `.local/` のキーストアが無い環境では AGP の既定デバッグ署名になる（交付用の署名APKではない）
 - **注意**：クラウド環境・CIで作るAPKはデバッグ署名で、プロジェクト専用鍵（`.local/amateur.keystore`）で署名された既存インストールには上書きできない（署名不一致）。実機配布用は手元VMの `./build.sh assembleDebug` で作る
 
 ## CI（GitHub Actions）
-`.github/workflows/ci.yml`：push／pull_request で JDK 21・Android SDK 35・Gradle 8.9 により `assembleDebug` と `testDebugUnitTest`（`AMATEUR_ROBOLECTRIC_ONLINE=1`）を実行。失敗時はテストレポートを artifact（`test-reports`）に保存。署名鍵は CI に無いためデバッグ署名でビルドが通る。
+`.github/workflows/ci.yml`：push／pull_request で JDK 21・Android SDK 37.2・build-tools 37.0.0・Gradle Wrapper 9.9.4 により `./gradlew assembleDebug` と `./gradlew testDebugUnitTest`（`AMATEUR_ROBOLECTRIC_ONLINE=1`）を実行。失敗時はテストレポートを artifact（`test-reports`）に保存。署名鍵は CI に無いためデバッグ署名でビルドが通る。
 
 ## 未検証（実機待ち）
+- v0.14.0 の見た目を実機とダークモードで見たとき（空の☆、止まっているスリープタイマー、コピー、件数バッジ、破棄・削除の文字が、赤い主ボタンより静かであること）。JVM のスクリーンショットはライトモードのみ
+- 読み上げ（TalkBack）で「設定」「お気に入りにする」「前の曲」「次の曲」「シャッフル、オフ」「リピート、オフ」「入れる、未確定の曲あり」が意図どおり読まれるか
+- targetSdk を 37 にしたあとの実機（戻る操作で再生シートが先に閉じるか、大きい画面での表示）
+- ウィジェットの再生／次へのボタンは 44dp のまま。実機の押しやすさは未確認
 - 実機での色の見え方・特大再生ボタンの押しやすさ・歌詞スクロール感
 - Suno等の実ダウンロードファイルでの束ね判定の精度
 - Android機種差（Scoped Storage周りのフォルダ許可）

@@ -159,7 +159,7 @@ class InboxList(
             setImageDrawable(PlayPauseDrawable(iconColor, isAuditionPlaying))
             contentDescription = if (isAuditionPlaying) "試聴を一時停止" else "試聴"
             tag = "audition-${item.id}"
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 44), Ui.dp(c, 44))
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
             setPadding(Ui.dp(c, 12), Ui.dp(c, 12), Ui.dp(c, 12), Ui.dp(c, 12))
             Motion.pressable(this, Ui.RADIUS_PILL, onAccent = isAuditionPlaying)
             setOnClickListener { cb.onAuditionPending(item) }
@@ -227,7 +227,7 @@ class InboxList(
         // The inbox's exit door: discard this file for good. A quiet text
         // action under the card's real actions, with the terms in the
         // host's confirmation dialog.
-        root.addView(Ui.text(c, "破棄する", Ui.TYPE_CAPTION, Ui.ACCENT_TEXT).apply {
+        root.addView(Ui.text(c, "破棄する", Ui.TYPE_CAPTION, Ui.MUTED).apply {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = Ui.dp(c, 48) // touch target
             setPadding(0, Ui.dp(c, 4), 0, 0)
