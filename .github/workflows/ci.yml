@@ -37,6 +37,18 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      # Robolectric downloads its android-all jars from Maven Central into ~/.m2
+      # while the tests run, outside the Gradle cache. A failed download fails the
+      # tests, so keep the jars between runs. The key follows the Robolectric
+      # version and the SDK levels the tests ask for.
+      - name: Cache Robolectric runtime jars (~/.m2)
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-m2-${{ hashFiles('app/build.gradle.kts', 'app/src/test/**/*.kt', 'app/src/test/**/*.java', 'app/src/test/resources/robolectric.properties') }}
+          restore-keys: |
+            robolectric-m2-
+
       # .local/（署名鍵）は CI には無い → デバッグ署名のまま通る分岐を使う。
       # One Gradle invocation configures the project once for both tasks.
       # Gradle still stops at the first failure, as the two steps did.
