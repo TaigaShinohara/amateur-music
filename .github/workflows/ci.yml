@@ -1,8 +1,12 @@
 name: CI
 
 on:
+  # Branch pushes are already covered by their pull request; running both
+  # tested every commit twice.
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -34,11 +38,10 @@ jobs:
           gradle-version: "8.9"
 
       # .local/（署名鍵）は CI には無い → デバッグ署名のまま通る分岐を使う。
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
-
-      - name: Unit tests
-        run: gradle testDebugUnitTest --no-daemon --stacktrace
+      # One Gradle invocation configures the project once for both tasks.
+      # Gradle still stops at the first failure, as the two steps did.
+      - name: Build debug APK and run unit tests
+        run: gradle assembleDebug testDebugUnitTest --no-daemon --stacktrace
 
       - name: Upload test reports
         if: failure()
