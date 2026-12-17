@@ -54,7 +54,7 @@ AMATEUR_ROBOLECTRIC_ONLINE=1 gradle testDebugUnitTest   # Robolectric の androi
 - **注意**：クラウド環境・CIで作るAPKはデバッグ署名で、プロジェクト専用鍵（`.local/amateur.keystore`）で署名された既存インストールには上書きできない（署名不一致）。実機配布用は手元VMの `./build.sh assembleDebug` で作る
 
 ## CI（GitHub Actions）
-`.github/workflows/ci.yml`：push／pull_request で JDK 21・Android SDK 35・Gradle 8.9 により `assembleDebug` と `testDebugUnitTest`（`AMATEUR_ROBOLECTRIC_ONLINE=1`）を実行。失敗時はテストレポートを artifact（`test-reports`）に保存。署名鍵は CI に無いためデバッグ署名でビルドが通る。
+`.github/workflows/ci.yml`：main への push・pull_request・手動実行で JDK 21・Android SDK 35・Gradle 8.9 により `assembleDebug` と `testDebugUnitTest`（`AMATEUR_ROBOLECTRIC_ONLINE=1`）を実行。失敗時はテストレポートを artifact（`test-reports`）に保存。署名鍵は CI に無いためデバッグ署名でビルドが通る。
 
 ## 未検証（実機待ち）
 - 実機での色の見え方・特大再生ボタンの押しやすさ・歌詞スクロール感
