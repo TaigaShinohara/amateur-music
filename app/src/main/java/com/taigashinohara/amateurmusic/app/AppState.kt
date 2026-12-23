@@ -32,16 +32,23 @@ class AppState {
 
     var sheetOpen = false
 
-    /** Player sheet segment: 0 歌詞 / 1 つぎ / 2 生成情報. */
+    /** Player sheet segment: 0 歌詞 / 1 つぎ / 2 作った時. */
     var sheetTab = 0
 
     /** The version on screen / loaded in the player. */
     var currentVersionId: String? = null
 
     /** The song the player actually holds (set when a play executes and on
-     *  every media-item transition). While the resume song is the loaded
-     *  one, the shelf's resume card hides — the mini player already shows it. */
+     *  every media-item transition). */
     var loadedSongId: String? = null
+
+    /** Something was played (or sought) since this screen opened. Until then
+     *  the shelf leads with the 続きから card and there is no mini player;
+     *  afterwards it is the other way round. One of the two, never both. */
+    var playerTouched = false
+
+    /** The 続きから card is what the last render put on the shelf. */
+    var resumeCardShown = false
     var playbackSpeed = 1.0f
 
     /** Mirror of the sleep timer. The timer itself runs in the playback

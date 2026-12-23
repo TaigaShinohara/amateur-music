@@ -613,6 +613,7 @@ class PlaybackService : MediaLibraryService() {
                 this, title = title,
                 songId = md.extras?.getString(MediaItems.EXTRA_SONG_ID),
                 versionId = item.mediaId, sub = sub,
+                uri = item.localConfiguration?.uri?.toString().orEmpty(),
             )
         }
         PlayerWidgetProvider.savePlaying(this, p.isPlaying)

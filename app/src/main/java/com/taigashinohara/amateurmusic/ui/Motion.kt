@@ -84,15 +84,14 @@ object Motion {
      * Press feedback: a foreground ripple clipped to the view's
      * own silhouette, so every tappable element answers the press in the
      * same language. [radiusDp] < 0 draws an oval (round buttons);
-     * [onAccent] lightens the ripple for elements sitting on the red
-     * accent fill. Views keep their existing backgrounds — the ripple is
+     * [onFill] is for elements filled with the text color, where the
+     * ripple has to be the opposite shade. Views keep their existing backgrounds — the ripple is
      * a foreground, so custom GradientDrawable surfaces keep working.
      */
-    fun pressable(view: View, radiusDp: Int, onAccent: Boolean = false) {
+    fun pressable(view: View, radiusDp: Int, onFill: Boolean = false) {
         val c = view.context
         val color = when {
-            onAccent -> 0x40FFFFFF
-            Ui.isDark() -> 0x33FFFFFF
+            onFill != Ui.isDark() -> 0x40FFFFFF
             else -> 0x1F000000
         }
         val mask = GradientDrawable().apply {

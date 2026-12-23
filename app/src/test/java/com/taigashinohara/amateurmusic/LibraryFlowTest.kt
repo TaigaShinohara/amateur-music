@@ -283,9 +283,9 @@ class LibraryFlowTest {
         assertEquals(listOf(5, 10, 15, 30, 60), SleepTimer.OPTIONS_MINUTES)
         assertEquals(90_000L, SleepTimer.remainingMs(1_000_000L, 1_090_000L))
         assertEquals(0L, SleepTimer.remainingMs(2_000_000L, 1_090_000L))
-        assertEquals("あと1:30で止まる", SleepTimer.activeLabel(1_000_000L, 1_090_000L))
-        assertEquals("この曲の終わりで止まる", SleepTimer.activeLabel(1_000_000L, null, endOfTrack = true))
-        assertEquals("スリープタイマー", SleepTimer.activeLabel(1_000_000L, null, endOfTrack = false))
+        assertEquals("あと1:30", SleepTimer.activeLabel(1_000_000L, 1_090_000L))
+        assertEquals("曲の終わり", SleepTimer.activeLabel(1_000_000L, null, endOfTrack = true))
+        assertEquals("タイマー", SleepTimer.activeLabel(1_000_000L, null, endOfTrack = false))
     }
 
     @Test
@@ -390,16 +390,6 @@ class LibraryFlowTest {
             com.taigashinohara.amateurmusic.data.LibraryDao.HISTORY_CAP,
             library.snapshot().history.size,
         )
-    }
-
-    @Test
-    fun sleepTimerLabelCarriesNoOperationHint() {
-        // Minimal audit W4/R10: the set-state label is the state alone;
-        // the old （タップで変更） re-explanation is gone.
-        assertEquals("スリープタイマー", SleepTimer.label(null))
-        assertEquals("この曲の終わりで止まる", SleepTimer.label(SleepTimer.END_OF_TRACK))
-        assertEquals("あと15分で止まる", SleepTimer.label(15))
-        assertEquals("あと60分で止まる", SleepTimer.label(60))
     }
 
     @Test

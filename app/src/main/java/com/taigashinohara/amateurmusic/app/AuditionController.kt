@@ -27,6 +27,14 @@ class AuditionController(
 
     val isPlaying: Boolean get() = player?.isPlaying == true
 
+    /** How far the preview is, 0..1. */
+    val fraction: Float
+        get() {
+            val p = player ?: return 0f
+            val total = p.duration
+            return if (pendingId != null && total > 0) p.currentPosition.toFloat() / total else 0f
+        }
+
     /** Play / pause the preview of [item]; starting another file's preview
      *  replaces the current one. */
     fun toggle(item: PendingItem) {

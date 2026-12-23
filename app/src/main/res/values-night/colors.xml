@@ -2,5 +2,6 @@
 <resources>
     <color name="widget_bg">#1C1C1E</color>
     <color name="widget_text">#FFFFFF</color>
-    <color name="widget_muted">#98989F</color>
+    <color name="widget_muted">#A0A0A6</color>
+    <color name="dialog_bg">#1C1C1E</color>
 </resources>

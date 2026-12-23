@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Log
+import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.Toast
@@ -17,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.taigashinohara.amateurmusic.data.MediaStoreScanner
 import com.taigashinohara.amateurmusic.data.ScannedFile
+import com.taigashinohara.amateurmusic.ui.Motion
 import com.taigashinohara.amateurmusic.ui.Ui
 import java.io.File
 import java.util.UUID
@@ -161,7 +163,7 @@ class ImportController(private val env: AppEnv) {
                     activity.startActivity(
                         Intent(
                             android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.parse("package:$activity.packageName"),
+                            Uri.parse("package:${activity.packageName}"),
                         )
                     )
                 } catch (_: Exception) {
@@ -187,36 +189,46 @@ class ImportController(private val env: AppEnv) {
                         Ui.dp(activity, 20), Ui.dp(activity, 4),
                     )
                 }
-                val statusText = if (granted) {
-                    "自動取り込みは有効です（Download / Recordings / Music）"
-                } else {
-                    "自動取り込みは止まっています"
-                }
-                box.addView(Ui.text(activity, statusText, Ui.TYPE_SUB, Ui.TEXT, bold = true))
-                box.addView(Ui.text(activity, "端末内のみ保存・外部送信なし", Ui.TYPE_CAPTION, Ui.MUTED).apply {
-                    setPadding(0, Ui.dp(activity, 4), 0, Ui.dp(activity, 14))
-                })
+                box.addView(Ui.text(
+                    activity,
+                    if (granted) "自動取り込み：オン" else "自動取り込み：オフ",
+                    Ui.TYPE_BODY, Ui.TEXT, bold = true,
+                ))
+                box.addView(Ui.text(
+                    activity,
+                    if (granted) "Download・Recordings・Musicの曲が入ります" else "曲は端末の外に出ません",
+                    Ui.TYPE_CAPTION, Ui.MUTED,
+                ).apply { setPadding(0, Ui.dp(activity, 2), 0, Ui.dp(activity, 12)) })
                 var dialogRef: AlertDialog? = null
+                /** One line of the settings: a plain full-width row. */
+                fun row(label: String, onClick: () -> Unit) {
+                    box.addView(Ui.hairline(activity))
+                    box.addView(Ui.text(activity, label, Ui.TYPE_BODY, Ui.TEXT).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = Ui.dp(activity, 56)
+                        Motion.pressable(this, 0)
+                        setOnClickListener {
+                            dialogRef?.dismiss()
+                            onClick()
+                        }
+                    })
+                }
                 if (!granted) {
-                    box.addView(Ui.primaryButton(activity, "自動取り込みを許可する") {
+                    box.addView(Ui.primaryButton(activity, "オンにする") {
                         dialogRef?.dismiss()
                         onPermissionAllow()
                     }, LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { bottomMargin = Ui.dp(activity, 10) })
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(activity, 52),
+                    ).apply { bottomMargin = Ui.dp(activity, 16) })
                 }
-                box.addView(Ui.secondaryButton(activity, "ファイルを選んで追加") {
-                    dialogRef?.dismiss()
+                row("ファイルを選んで追加") {
                     try {
                         openDocumentLauncher.launch(arrayOf("audio/*"))
                     } catch (_: Exception) {
                         Toast.makeText(activity, "ファイル選択画面を開けませんでした", Toast.LENGTH_SHORT).show()
                     }
-                }, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = Ui.dp(activity, 10) })
-                box.addView(Ui.secondaryButton(activity, "ライブラリを書き出す（バックアップ）") {
-                    dialogRef?.dismiss()
+                }
+                row("バックアップを書き出す") {
                     try {
                         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.JAPAN)
                             .format(java.util.Date())
@@ -224,11 +236,8 @@ class ImportController(private val env: AppEnv) {
                     } catch (_: Exception) {
                         Toast.makeText(activity, "保存先の選択画面を開けませんでした", Toast.LENGTH_SHORT).show()
                     }
-                }, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = Ui.dp(activity, 10) })
-                box.addView(Ui.secondaryButton(activity, "ライブラリを読み込む（置き換え）") {
-                    dialogRef?.dismiss()
+                }
+                row("バックアップから戻す") {
                     try {
                         importLibraryLauncher.launch(
                             arrayOf("application/json", "text/plain", "application/octet-stream"),
@@ -236,12 +245,9 @@ class ImportController(private val env: AppEnv) {
                     } catch (_: Exception) {
                         Toast.makeText(activity, "ファイル選択画面を開けませんでした", Toast.LENGTH_SHORT).show()
                     }
-                }, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = Ui.dp(activity, 10) })
+                }
                 if (ignored > 0) {
-                    box.addView(Ui.secondaryButton(activity, "削除・破棄した曲を再取り込み（${ignored}件）") {
-                        dialogRef?.dismiss()
+                    row("外した${ignored}件をまた取り込む") {
                         env.io.execute {
                             val cleared = env.library.clearIgnored()
                             env.mainHandler.post {
@@ -255,12 +261,10 @@ class ImportController(private val env: AppEnv) {
                                 }
                             }
                         }
-                    }, LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ))
+                    }
                 }
                 dialogRef = AlertDialog.Builder(activity)
-                    .setTitle("取り込みの設定")
+                    .setTitle("設定")
                     .setView(box)
                     .setNegativeButton("閉じる", null)
                     .show().apply { styleDialogButtons() }
@@ -299,7 +303,7 @@ class ImportController(private val env: AppEnv) {
         AlertDialog.Builder(activity)
             .setTitle("ライブラリを読み込みますか？")
             .setMessage(
-                "いまの棚（曲・歌詞・プロンプト・★・続き）を、選んだファイルの内容に置き換えます。\n" +
+                "いまの棚（曲・歌詞・プロンプト・残す曲の印・続き）を、選んだファイルの内容に置き換えます。\n" +
                     "置き換え前の内容はアプリ内に1つだけ控えを残します。"
             )
             .setPositiveButton("読み込む") { _, _ -> importLibraryFrom(uri) }

@@ -21,7 +21,11 @@ import com.taigashinohara.amateurmusic.ui.ShelfList
 import com.taigashinohara.amateurmusic.ui.ShelfSort
 import com.taigashinohara.amateurmusic.ui.ShelfState
 import com.taigashinohara.amateurmusic.ui.ShelfFilter
+import com.taigashinohara.amateurmusic.ui.WaveSeekBar
+import com.taigashinohara.amateurmusic.ui.WaveTile
+import com.taigashinohara.amateurmusic.ui.WaveView
 import java.io.File
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -99,6 +103,7 @@ class ScreenScreenshotTest {
         // The sample rows' dates are relative to "now"; pin it (2026-12-10
         // 12:00 JST) so the goldens do not change with the day of the run.
         com.taigashinohara.amateurmusic.data.SampleData.clock = { FIXED_NOW_MS }
+        com.taigashinohara.amateurmusic.ui.Ui.clock = { FIXED_NOW_MS }
         RuntimeEnvironment.getApplication()
             .getSharedPreferences("amateur", Context.MODE_PRIVATE)
             .edit().putBoolean("permissionAsked", permissionAsked).apply()
@@ -118,13 +123,14 @@ class ScreenScreenshotTest {
         )
         val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
         // Sample seeding runs on a background executor; wait for it to land.
-        val deadline = System.currentTimeMillis() + 15_000
+        val deadline = System.currentTimeMillis() + 40_000
         while (System.currentTimeMillis() < deadline) {
             shadowOf(Looper.getMainLooper()).idle()
-            if (allTexts(activity.window.decorView).any { it.contains("サンプル") }) break
+            if (activity.window.decorView.findViewWithTag<View>("resumecard") != null) break
             Thread.sleep(100)
         }
         shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("sample library loaded", activity.window.decorView.findViewWithTag<View>("resumecard") != null)
         return activity
     }
 
@@ -133,6 +139,47 @@ class ScreenScreenshotTest {
         assertTrue("tab-$index exists", tab != null)
         tab.performClick()
         shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    /** Waveforms are measured on a background thread and land as a
+     *  re-render; a golden must show them, not the waiting state. */
+    private fun waitForWaves(activity: MainActivity) {
+        fun pending(v: View): Boolean = when (v) {
+            is WaveTile -> !v.ready
+            is WaveView -> v.wave == null
+            is WaveSeekBar -> v.wave == null
+            is ViewGroup -> (0 until v.childCount).any { pending(v.getChildAt(it)) }
+            else -> false
+        }
+        val deadline = System.currentTimeMillis() + 40_000
+        do {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (!pending(activity.window.decorView)) return
+            Thread.sleep(50)
+        } while (System.currentTimeMillis() < deadline)
+        throw AssertionError("waveforms never arrived")
+    }
+
+    /** The view carrying [label] as its spoken name (icon buttons have no text). */
+    private fun findLabeled(root: View, label: String): View? {
+        if (root.contentDescription?.toString() == label) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findLabeled(root.getChildAt(i), label)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun openSheet(activity: MainActivity) {
+        activity.window.decorView.findViewWithTag<View>("resumecard").performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    /** The titles of the dialog that is showing, clicked by [entry]. */
+    private fun dialogItems(): List<String> {
+        val list = (org.robolectric.shadows.ShadowDialog.getLatestDialog() as android.app.AlertDialog).listView
+        return (0 until list.adapter.count).map { list.adapter.getItem(it).toString() }
     }
 
     private fun findText(root: View, text: String): TextView? {
@@ -160,32 +207,54 @@ class ScreenScreenshotTest {
     @Test
     fun shelfShowsResumeCardAndSongs_notBlank() {
         val activity = launch(permissionAsked = true)
+        waitForWaves(activity)
         val root = activity.window.decorView
         assertTrue("content height > 0", root.height > 0)
         val texts = allTexts(root)
-        assertTrue("app title", texts.any { it.contains("アマチュアミュージック") })
-        // DR-01 regression: the large title must fit on ONE line (at 34sp
-        // it wrapped mid-word as 「アマチュアミュー／ジック」).
-        val title = findText(root, "アマチュアミュージック")
-        assertTrue("app title view exists", title != null)
-        assertTrue("app title on one line (DR-01)", title!!.lineCount == 1)
-        // Minimal audit I14/R6: the subtitle that restated the app name
-        // under the title is gone.
-        assertTrue("no restating subtitle (I14)", texts.none { it == "自分の生成曲の棚" })
-        // Resume card does not duplicate the mini player when both show the same song.
-        assertTrue("no duplicate resume card with mini player", texts.none { it == "続きから" || it == "続き" })
+        val title = findText(root, "棚")
+        assertTrue("title on one line", title != null && title.lineCount == 1)
+        assertTrue("search and settings beside it", findLabeled(root, "検索") != null && findLabeled(root, "設定") != null)
+        // Nothing played yet: the 続きから card leads, and the mini player
+        // (which would say the same) stays away.
+        assertTrue("resume card with what is left", texts.any { it == "続きから ・ 残り 0:07" })
+        val mini = root.findViewWithTag<View>("miniplayer")
+        assertTrue("no mini player beside the card", mini.visibility == View.GONE)
         assertTrue("sample song listed", texts.any { it.contains("雨の日のテーマ") })
-        assertTrue("all filter chip", texts.any { it == "すべて" })
-        assertTrue("filter chips", texts.any { it == "★だけ" })
-        assertTrue("settings gear (R2-02)", texts.any { it == "⚙" })
-        assertTrue("section heading matches sort", texts.any { it == "新しい順" })
-        assertTrue("item count shown", texts.any { it.endsWith("曲") })
-        // Play/pause uses crisp vector PlayPauseDrawable instead of Unicode ▶.
-        assertTrue("no Unicode play glyph on shelf", texts.none { it == "▶" })
-        assertTrue("mini player vector play button", root.findViewWithTag<View>("miniplaybtn") != null)
-        val mini = activity.window.decorView.findViewWithTag<View>("miniplayer")
-        assertTrue("mini player visible on shelf (v0.4.0)", mini != null && mini.visibility == View.VISIBLE)
+        assertTrue("filters", texts.containsAll(listOf("すべて", "残す曲", "まだ聞いてない")))
+        assertTrue("heading is the order", texts.any { it == "新しい順" })
+        assertTrue("no glyphs drawn as text", texts.none { t -> t.any { it in "▶♪♫⬇⚙★☆✕×●" } })
         shot(activity, "shelf")
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w393dp-h915dp-night")
+    fun darkTheme() {
+        val activity = launch(permissionAsked = true)
+        waitForWaves(activity)
+        shot(activity, "shelf_dark")
+        openSheet(activity)
+        waitForWaves(activity)
+        shot(activity, "sheet_dark")
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w320dp-h640dp")
+    fun narrowScreenKeepsEveryControl() {
+        val activity = launch(permissionAsked = true)
+        waitForWaves(activity)
+        shot(activity, "shelf_narrow")
+        openSheet(activity)
+        waitForWaves(activity)
+        val root = activity.window.decorView
+        val frame = root.findViewWithTag<View>("sheetframe")
+        for (tag in listOf("star", "sheetmenu", "shuffle", "playbtn", "repeat", "sleeptimer")) {
+            val v = root.findViewWithTag<View>(tag)
+            val at = IntArray(2)
+            v.getLocationInWindow(at)
+            assertTrue("$tag inside the screen", at[0] >= 0 && at[0] + v.width <= frame.width)
+            assertTrue("$tag is 48dp to touch", v.height >= 48 && v.width >= 48)
+        }
+        shot(activity, "sheet_narrow")
     }
 
     @Test
@@ -206,6 +275,7 @@ class ScreenScreenshotTest {
             "no separate permission description (W2)",
             texts.none { it.contains("あとからでもできます") },
         )
+        waitForWaves(activity)
         shot(activity, "onboarding")
     }
 
@@ -225,107 +295,58 @@ class ScreenScreenshotTest {
     @Test
     fun playerSheetReachesEveryPlayerFeature() {
         val activity = launch(permissionAsked = true)
-        // Open the sheet from the mini player.
-        val mini = activity.window.decorView.findViewWithTag<View>("miniplayer")
-        assertTrue("mini player visible", mini != null && mini.visibility == View.VISIBLE)
-        mini!!.performClick()
-        shadowOf(Looper.getMainLooper()).idle()
-        var texts = allTexts(activity.window.decorView)
+        openSheet(activity)
+        waitForWaves(activity)
+        val root = activity.window.decorView
+        var texts = allTexts(root)
         assertTrue("song title", texts.any { it.contains("雨の日のテーマ") })
-        assertTrue("lyrics tab", texts.any { it == "歌詞" })
-        assertTrue("prompt tab", texts.any { it == "生成情報" })
-        assertTrue("sleep timer", texts.any { it.contains("スリープタイマー") })
-        // v0.9.0 baseline additions, all inside the existing sheet:
-        assertTrue("shuffle button (#6)", activity.window.decorView.findViewWithTag<View>("shuffle") != null)
-        assertTrue("repeat button (#7)", activity.window.decorView.findViewWithTag<View>("repeat") != null)
-        assertTrue("seek back (#4)", texts.any { it == "-10秒" })
-        assertTrue("seek forward (#4)", texts.any { it == "+10秒" })
+        assertTrue("segments", texts.containsAll(listOf("歌詞", "つぎ", "作った時")))
+        assertTrue("sleep timer", texts.any { it == "タイマー" })
+        assertTrue("shuffle button (#6)", root.findViewWithTag<View>("shuffle") != null)
+        assertTrue("repeat button (#7)", root.findViewWithTag<View>("repeat") != null)
+        assertTrue("seek buttons (#4)", texts.containsAll(listOf("−10秒", "+10秒")))
         assertTrue("speed label (#5)", texts.any { it == "1.0×" })
-        assertTrue("volume label (#41)", texts.any { it == "音量" })
-        assertTrue("volume slider (#41)", activity.window.decorView.findViewWithTag<View>("volumebar") != null)
-        assertTrue("queue segment (#13)", texts.any { it == "つぎ" })
-        // The footer (edit / playback settings / management links) is the
-        // last row of the sheet's list: scroll to it, then back.
-        scrollSheet(activity, toEnd = true)
-        val footerTexts = allTexts(activity.window.decorView)
-        assertTrue("song text edit (R2-03, +title #24)", footerTexts.any { it == "曲名・歌詞・プロンプトを編集" })
-        assertTrue("delete song link (#25)", footerTexts.any { it == "この曲を削除" })
-        assertTrue("crossfade setting (#8)", footerTexts.any { it == "クロスフェード" })
-        assertTrue("unbundle link shortened (W6)", footerTexts.any { it == "バージョンを外す" })
-        assertTrue(
-            "old long unbundle link gone (W6)",
-            footerTexts.none { it.contains("入れるへ戻す") },
-        )
-        scrollSheet(activity, toEnd = false)
-        // The queue segment shows the (empty, in tests) queue state.
-        val queueSeg = findText(activity.window.decorView, "つぎ")
-        assertTrue("queue segment exists", queueSeg != null)
-        queueSeg!!.performClick()
-        shadowOf(Looper.getMainLooper()).idle()
-        texts = allTexts(activity.window.decorView)
-        assertTrue("empty queue state (#13)", texts.any { it == "キューはまだありません" })
-        val lyricsSeg = findText(activity.window.decorView, "歌詞")
-        assertTrue("lyrics segment exists", lyricsSeg != null)
-        lyricsSeg!!.performClick()
-        shadowOf(Looper.getMainLooper()).idle()
-        // Minimal audit W6: the unbundle link is the short action label;
-        // the destination is the confirmation dialog's job.
-        assertTrue("unbundle link shortened (W6)", texts.any { it == "バージョンを外す" })
-        assertTrue(
-            "old long unbundle link gone (W6)",
-            texts.none { it.contains("入れるへ戻す") },
-        )
-        // The canonical service line lives under the title (audit N6).
-        assertTrue("service line", texts.any { it.contains("Suno") })
-        val miniWhileOpen = activity.window.decorView.findViewWithTag<View>("miniplayer")
+        assertTrue("when and with what it was made", texts.any { it.contains("Suno") })
+        assertTrue("waveform is the seek bar", root.findViewWithTag<View>("seek") is WaveSeekBar)
+        assertTrue("time", texts.any { it == "0:05 / 0:12" })
         assertTrue(
             "mini player hidden while sheet is open",
-            miniWhileOpen != null && miniWhileOpen.visibility == View.GONE,
+            root.findViewWithTag<View>("miniplayer").visibility == View.GONE,
         )
-        // PB-02 regression: switching versions before anything has played
-        // (no controller in tests, empty queue on a device) must still
-        // select the tapped version — the golden shows the v2 chip lit.
-        val v2 = findText(activity.window.decorView, "v2")
-        assertTrue("v2 chip exists", v2 != null)
-        v2!!.performClick()
-        shadowOf(Looper.getMainLooper()).idle()
-        texts = allTexts(activity.window.decorView)
-        assertTrue("still on the song after version tap", texts.any { it.contains("雨の日のテーマ") })
         shot(activity, "sheet")
-        // Minimal audit R2: the prompt tab no longer repeats service /
-        // model — the line under the title is the one canonical place.
-        val promptSeg = findText(activity.window.decorView, "生成情報")
-        assertTrue("prompt segment exists", promptSeg != null)
-        promptSeg!!.performClick()
+
+        // Everything that is not playing lives in the 「…」.
+        root.findViewWithTag<View>("sheetmenu").performClick()
         shadowOf(Looper.getMainLooper()).idle()
-        texts = allTexts(activity.window.decorView)
-        assertTrue("prompt body has the date made", texts.any { it.contains("作った日") })
-        assertTrue(
-            "no service/model repeat in prompt tab (R2)",
-            texts.none { it.contains("サービス：") || it.contains("モデル：") },
+        assertEquals(
+            listOf("編集", "共有", "クロスフェードをオンにする", "v1を外す", "この曲を削除"),
+            dialogItems(),
         )
-        // OP-01: with animations disabled (test/reduced-motion path),
-        // the opened sheet rests exactly in place — no residual slide
-        // offset on its frame. On a device the same state is where the
-        // spring lands.
-        val sheetFrame = activity.window.decorView.findViewWithTag<View>("sheetframe")
-        assertTrue("sheet frame found", sheetFrame != null)
-        assertTrue(
-            "sheet rests at translationY 0 (OP-01)",
-            sheetFrame!!.translationY == 0f,
-        )
-        // The grabber closes the sheet and the mini player returns.
-        val grabber = activity.window.decorView.findViewWithTag<View>("grabber")
-        assertTrue("grabber exists", grabber != null)
-        grabber!!.performClick()
+        org.robolectric.shadows.ShadowDialog.getLatestDialog().dismiss()
+
+        // PB-02 regression: switching versions before anything has played
+        // must still select the tapped version.
+        root.findViewWithTag<View>("lane-ver-sample-ame-2").performClick()
         shadowOf(Looper.getMainLooper()).idle()
-        texts = allTexts(activity.window.decorView)
-        assertTrue("sheet closed", texts.none { it == "生成情報" })
-        val miniAfter = activity.window.decorView.findViewWithTag<View>("miniplayer")
-        assertTrue(
-            "mini player back after close",
-            miniAfter != null && miniAfter.visibility == View.VISIBLE,
-        )
+        texts = allTexts(root)
+        assertTrue("v2 selected at the same place", texts.any { it == "0:05 / 0:14" })
+        assertTrue("v1 is now the one to switch to", root.findViewWithTag<View>("lane-ver-sample-ame-1") != null)
+
+        findText(root, "つぎ")!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("empty queue state (#13)", allTexts(root).any { it == "つぎの曲はまだありません" })
+        findText(root, "作った時")!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("date made", allTexts(root).any { it == "作った日" })
+
+        val sheetFrame = root.findViewWithTag<View>("sheetframe")
+        assertTrue("sheet rests at translationY 0 (OP-01)", sheetFrame.translationY == 0f)
+        root.findViewWithTag<View>("grabber").performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("sheet closed", allTexts(root).none { it == "作った時" })
+        // The version changed, so the card's 続き is no longer the loaded
+        // one: the mini player takes over.
+        assertTrue("mini player after close", root.findViewWithTag<View>("miniplayer").visibility == View.VISIBLE)
     }
 
     @Test
@@ -340,8 +361,8 @@ class ScreenScreenshotTest {
         // style). Before, the tap switched tabs (and, with no controller,
         // silently played nothing).
         var texts = allTexts(activity.window.decorView)
-        assertTrue("still on shelf after tap", texts.any { it == "アマチュアミュージック" })
-        assertTrue("player sheet not shown", texts.none { it == "生成情報" })
+        assertTrue("still on shelf after tap", texts.any { it == "棚" })
+        assertTrue("player sheet not shown", texts.none { it == "作った時" })
         val mini = activity.window.decorView.findViewWithTag<View>("miniplayer")
         assertTrue("mini player visible after tap", mini != null && mini.visibility == View.VISIBLE)
         assertTrue(
@@ -352,7 +373,7 @@ class ScreenScreenshotTest {
         mini.performClick()
         shadowOf(Looper.getMainLooper()).idle()
         texts = allTexts(activity.window.decorView)
-        assertTrue("player sheet opened from mini player", texts.any { it == "生成情報" })
+        assertTrue("player sheet opened from mini player", texts.any { it == "作った時" })
         assertTrue("sheet shows the tapped song", texts.any { it == "駅前モーニング（サンプル）" })
         val miniAfter = activity.window.decorView.findViewWithTag<View>("miniplayer")
         assertTrue(
@@ -367,7 +388,7 @@ class ScreenScreenshotTest {
         val root = activity.window.decorView
         // STARRED: the heading that repeated the chip is gone (I15/R5);
         // the starred sample song is listed.
-        val starChip = findText(root, "★だけ")
+        val starChip = findText(root, "残す曲")
         assertTrue("star chip exists", starChip != null)
         starChip!!.performClick()
         shadowOf(Looper.getMainLooper()).idle()
@@ -383,7 +404,7 @@ class ScreenScreenshotTest {
         shadowOf(Looper.getMainLooper()).idle()
         texts = allTexts(root)
         assertTrue("no repeating heading (I15)", texts.none { it == "まだ聞いてない曲" })
-        assertTrue("count badge (I5)", texts.any { it == "v×2" })
+        assertTrue("count badge (I5)", texts.any { it.endsWith(" ・ 2バージョン") })
         assertTrue("no per-version badge labels (I5)", texts.none { it == "v1" || it == "v2" })
     }
 
@@ -414,8 +435,6 @@ class ScreenScreenshotTest {
             override fun onPermissionAllow() {}
             override fun onPermissionLater() {}
             override fun onPermissionSettings() {}
-            override fun onUnbundleVersion(version: SongVersion) {}
-            override fun onEditSongText(song: Song) {}
             override fun onPastePending(item: PendingItem) {}
             override fun onResolvePending(item: PendingItem, targetSongId: String?) {}
             override fun onSongLongPress(songId: String) {}
@@ -423,14 +442,13 @@ class ScreenScreenshotTest {
             override fun onToggleRepeat() {}
             override fun onSeekBy(deltaMs: Long) {}
             override fun onSpeedTap() {}
-            override fun onVolumeChange(level: Int) {}
             override fun onSheetTab(index: Int) {}
             override fun onQueueMove(index: Int, delta: Int) {}
             override fun onQueueRemove(index: Int) {}
             override fun onQueueJump(index: Int) {}
-            override fun onDeleteSong(song: Song) {}
-            override fun onDiscardPending(item: PendingItem) {}
-            override fun onCrossfadeToggle() {}
+            override fun onSheetMenu(song: Song, version: SongVersion) {}
+            override fun onPendingMenu(item: PendingItem) {}
+            override fun onPickSong(onPicked: (songId: String) -> Unit) {}
             override fun onCopyText(label: String, text: String) {}
             override fun onAuditionPending(item: PendingItem) {}
         }
@@ -458,12 +476,12 @@ class ScreenScreenshotTest {
         val list = ShelfList(ctx, cb, actions)
         list.update(state(false))
         layoutNow(list.view)
-        assertTrue("resume card shown", allTexts(list.view).any { it == "続きから" })
+        assertTrue("resume card shown", allTexts(list.view).any { it.startsWith("続きから") })
         list.update(state(true))
         shadowOf(Looper.getMainLooper()).idle()
         layoutNow(list.view)
         val hiddenTexts = allTexts(list.view)
-        assertTrue("resume card hidden (R1)", hiddenTexts.none { it == "続きから" || it == "続き" })
+        assertTrue("resume card hidden (R1)", hiddenTexts.none { it.startsWith("続きから") })
         assertTrue("song back in the list (R1)", hiddenTexts.any { it == "テスト曲" })
     }
 
@@ -471,16 +489,31 @@ class ScreenScreenshotTest {
     fun inboxShowsPendingItem() {
         val activity = launch(permissionAsked = true)
         clickTab(activity, 1)
-        val texts = allTexts(activity.window.decorView)
-        assertTrue("pending count", texts.any { it.contains("未確定") })
-        assertTrue("pending file", texts.any { it.contains("audio_20251201_night.wav") })
-        // DR-05: both card actions exist; the golden shows them stacked
-        // inside the card instead of overflowing its right edge.
-        assertTrue("paste button (DR-05)", texts.any { it == "歌詞・プロンプトを貼る" })
-        assertTrue("send-to-shelf button (DR-05)", texts.any { it == "棚へ送る" })
-        // v0.9.0 (#25): the discard exit exists on the card too.
-        assertTrue("discard link (#25)", texts.any { it == "破棄する" })
+        waitForWaves(activity)
+        val root = activity.window.decorView
+        val texts = allTexts(root)
+        assertTrue("pending file", texts.any { it == "audio_20251201_night" })
+        assertTrue("new song is the default", findText(root, "新しい曲にする") != null)
+        assertTrue("paste and send", texts.containsAll(listOf("歌詞・プロンプトを貼る", "棚へ送る")))
         shot(activity, "inbox")
+
+        // Picking a shelf song adds it as a chosen destination, with the
+        // version it will become.
+        clickClickable(findText(root, "棚の曲に足す")!!)
+        assertTrue("shelf songs offered", dialogItems().contains("雨の日のテーマ（サンプル）"))
+        val dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog() as android.app.AlertDialog
+        val index = dialogItems().indexOf("雨の日のテーマ（サンプル）")
+        dialog.listView.performItemClick(null, index, index.toLong())
+        shadowOf(Looper.getMainLooper()).idle()
+        val picked = findText(root, "雨の日のテーマ（サンプル）に足す")
+        assertTrue("picked song is a destination", picked != null)
+        assertTrue("and it is selected", (picked!!.parent as View).isSelected)
+        assertTrue("it becomes v3", findText(root, "v3になる") != null)
+
+        // v0.9.0 (#25): the discard exit.
+        findLabeled(root, "その他の操作")!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("破棄する"), dialogItems())
     }
 
     @Test
@@ -490,7 +523,7 @@ class ScreenScreenshotTest {
         // filter's set), and the resume card steps aside while typing.
         val activity = launch(permissionAsked = true)
         val root = activity.window.decorView
-        val chip = findText(root, "検索")
+        val chip = findLabeled(root, "検索")
         assertTrue("search chip exists (#19)", chip != null)
         clickClickable(chip!!)
         val field = root.findViewWithTag<android.widget.EditText>("searchfield")
@@ -507,10 +540,10 @@ class ScreenScreenshotTest {
         )
         assertTrue(
             "resume card hidden while searching",
-            texts.none { it == "続きから" || it == "続き" },
+            texts.none { it.startsWith("続きから") },
         )
         // Sort row is part of the shelf chrome now (#20).
-        assertTrue("sort row (#20)", texts.any { it.startsWith("並び替え：") })
+        assertTrue("sort row (#20)", findLabeled(root, "並び替え：新しい順") != null)
     }
 
     @Test
@@ -522,7 +555,7 @@ class ScreenScreenshotTest {
         // cursor are simply never touched.
         val activity = launch(permissionAsked = true)
         val root = activity.window.decorView
-        clickClickable(findText(root, "検索")!!)
+        clickClickable(findLabeled(root, "検索")!!)
         val field = root.findViewWithTag<android.widget.EditText>("searchfield")
         assertTrue("search field opens", field != null)
         assertTrue("opening the search focuses the field", field!!.isFocused)

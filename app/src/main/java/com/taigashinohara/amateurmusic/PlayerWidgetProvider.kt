@@ -10,11 +10,9 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
-import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
 import android.widget.RemoteViews
@@ -23,8 +21,10 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.taigashinohara.amateurmusic.data.EmbeddedArtwork
+import com.taigashinohara.amateurmusic.data.Waveforms
 import com.taigashinohara.amateurmusic.playback.PlaybackService
 import com.taigashinohara.amateurmusic.ui.Ui
+import com.taigashinohara.amateurmusic.ui.WaveTile
 
 /**
  * Widget: the last-played song (jacket when the file has one), a real
@@ -55,8 +55,8 @@ class PlayerWidgetProvider : AppWidgetProvider() {
         const val ACTION_TOGGLE = "com.taigashinohara.amateurmusic.widget.TOGGLE"
         const val ACTION_NEXT = "com.taigashinohara.amateurmusic.widget.NEXT"
 
-        // Ui.ARTWORK_PALETTE[0] (dusty rose) — the no-song-yet default.
-        private const val DEFAULT_ART_COLOR = 0xFFB45A63.toInt()
+        // The tile before any song was played (one of Ui.SONG_COLORS).
+        private const val DEFAULT_ART_COLOR = 0xFF5B5573.toInt()
         private const val PREFS = "widget"
         private const val ART_PX = 144
 
@@ -71,12 +71,14 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             songId: String?,
             versionId: String,
             sub: String,
+            uri: String,
         ) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString("nowTitle", title)
                 .putString("nowSongId", songId)
                 .putString("nowVersionId", versionId)
                 .putString("nowSub", sub)
+                .putString("nowUri", uri)
                 .apply()
         }
 
@@ -98,10 +100,10 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             val views = RemoteViews(context.packageName, R.layout.widget_player)
             views.setTextViewText(R.id.widget_title, title)
             views.setTextViewText(R.id.widget_sub, sub)
-            views.setImageViewBitmap(R.id.widget_art, artworkBitmap(context, songId, versionId))
+            views.setImageViewBitmap(R.id.widget_art, artworkBitmap(context, songId, versionId, prefs.getString("nowUri", null)))
             views.setImageViewResource(
                 R.id.widget_play,
-                if (playing) R.drawable.ic_widget_pause else R.drawable.ic_widget_play,
+                if (playing) R.drawable.ic_pause else R.drawable.ic_play,
             )
             views.setContentDescription(R.id.widget_play, if (playing) "一時停止" else "再生")
             views.setOnClickPendingIntent(R.id.widget_play, broadcast(context, ACTION_TOGGLE, 1))
@@ -123,9 +125,11 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             )
 
         /** The song's jacket (rounded) when one is cached; otherwise the
-         *  rounded tile in the song's color with the ♪ mark. Drawn as a
+         *  same waveform tile the app shows. Drawn as a
          *  bitmap because RemoteViews cannot recolor a drawable. */
-        private fun artworkBitmap(context: Context, songId: String?, versionId: String?): Bitmap {
+        private fun artworkBitmap(
+            context: Context, songId: String?, versionId: String?, uri: String?,
+        ): Bitmap {
             val size = ART_PX
             val radius = 36f // ≈ the in-app 12dp tile radius at this size
             val jacket = versionId?.let {
@@ -143,15 +147,9 @@ class PlayerWidgetProvider : AppWidgetProvider() {
             }
             val base = songId?.let { Ui.artworkBaseColor(it) } ?: DEFAULT_ART_COLOR
             val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = base }
-            canvas.drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), radius, radius, fill)
-            val mark = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                textSize = size * 0.5f
-                typeface = Typeface.DEFAULT_BOLD
-                textAlign = Paint.Align.CENTER
-            }
-            val y = size / 2f - (mark.descent() + mark.ascent()) / 2f
-            canvas.drawText("♪", size / 2f, y, mark)
+            val box = RectF(0f, 0f, size.toFloat(), size.toFloat())
+            canvas.drawRoundRect(box, radius, radius, fill)
+            WaveTile.drawTileBars(canvas, box, uri?.let { Waveforms.cached(context, it) })
             return bmp
         }
 
