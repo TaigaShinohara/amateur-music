@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The tile before any song was played: DEFAULT_ART_COLOR and the flat,
+     not-measured bars of WaveTile, on its 52-unit grid. Shown in the widget
+     picker, where the provider has not drawn its bitmap. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="44dp"
+    android:height="44dp"
+    android:viewportWidth="52"
+    android:viewportHeight="52">
+    <path
+        android:fillColor="#5B5573"
+        android:pathData="M13 0h26a13 13 0 0 1 13 13v26a13 13 0 0 1 -13 13h-26a13 13 0 0 1 -13 -13v-26a13 13 0 0 1 13 -13z" />
+    <path
+        android:pathData="M11 25.5v1M16 25.5v1M21 25.5v1M26 25.5v1M31 25.5v1M36 25.5v1M41 25.5v1"
+        android:strokeWidth="3"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+</vector>

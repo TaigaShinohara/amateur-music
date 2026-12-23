@@ -62,7 +62,7 @@ ART_DIRECTION.md の役割表が正本。画面側に色の値を書かず、`Ui
 | 「…」のメニュー | `SongActions.showSongMenu`・`showSheetMenu`・`showPendingMenu` | 棚・再生シート・入れる | たまに使う操作の置き場。消す操作は必ず確認を挟む |
 | ダイアログ | 標準の AlertDialog＋`styleDialogButtons`＋`AppDialogTheme` | 全画面 | 角丸20・影なし。確定＝本文色の太字、取り消し＝補助色 |
 | 設定 | `ImportController.onPermissionSettings` | 棚の右上 | 状態1行＋全幅の行 |
-| ウィジェット | `PlayerWidgetProvider`＋XML | ホーム画面 | 曲タイル、曲名、再生／一時停止・次。未再生のときはボタンでもアプリを開く |
+| ウィジェット | `PlayerWidgetProvider`＋XML | ホーム画面 | 曲タイル、曲名、再生／一時停止・次。未再生のときはボタンでもアプリを開く。最初の幅は4マス。選ぶ画面の見本は同じXMLで、未再生の見た目を出す |
 | アプリアイコン | `mipmap-anydpi-v26/ic_launcher` | ホーム画面 | 黒地に7本の波形。先頭3本が「聞いた分」の赤 |
 
 ## 例外
