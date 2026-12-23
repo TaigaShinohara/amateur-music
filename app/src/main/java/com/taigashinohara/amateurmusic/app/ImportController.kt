@@ -237,7 +237,7 @@ class ImportController(private val env: AppEnv) {
                         Toast.makeText(activity, "保存先の選択画面を開けませんでした", Toast.LENGTH_SHORT).show()
                     }
                 }
-                row("バックアップから戻す（いまの棚と置き換え）") {
+                row("バックアップから戻す") {
                     try {
                         importLibraryLauncher.launch(
                             arrayOf("application/json", "text/plain", "application/octet-stream"),

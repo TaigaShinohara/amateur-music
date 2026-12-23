@@ -209,7 +209,9 @@ object WavWaveform {
  * null means "no waveform", and the screen shows a flat line.
  */
 object Waveforms {
-    private const val DECODE_TIMEOUT_MS = 90_000L
+    /** A decoder that produces nothing for this long is given up on. Slow is
+     *  fine: long songs on a busy phone take their time. */
+    private const val STALL_TIMEOUT_MS = 20_000L
 
     private fun file(context: Context, uri: String): File {
         val name = MessageDigest.getInstance("SHA-1").digest(uri.toByteArray())
@@ -273,8 +275,8 @@ object Waveforms {
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var float = false
-            val deadline = System.nanoTime() + DECODE_TIMEOUT_MS * 1_000_000L
-            while (System.nanoTime() < deadline) {
+            var lastOutput = System.nanoTime()
+            while (System.nanoTime() - lastOutput < STALL_TIMEOUT_MS * 1_000_000L) {
                 if (!inputDone) {
                     val i = c.dequeueInputBuffer(10_000L)
                     if (i >= 0) {
@@ -294,6 +296,7 @@ object Waveforms {
                     float = f.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
                         f.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
                 } else if (o >= 0) {
+                    lastOutput = System.nanoTime()
                     c.getOutputBuffer(o)?.let { feed(it, info, float, meter) }
                     c.releaseOutputBuffer(o, false)
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return meter.finish()
