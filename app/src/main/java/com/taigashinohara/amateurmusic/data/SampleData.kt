@@ -4,6 +4,7 @@ import android.content.Context
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.sin
@@ -33,16 +34,20 @@ object SampleData {
         val now = clock()
         val day = 86_400_000L
 
-        fun tone(name: String, freq: Double, seconds: Int): File {
-            val f = File(dir, name)
-            if (!f.exists()) writeWav(f, freq, seconds)
-            return f
+        val rainV1 = File(dir, "sample_ame_v1.wav")
+        val rainV2 = File(dir, "sample_ame_v2.wav")
+        val station = File(dir, "sample_eki.wav")
+        val night = File(dir, "sample_yoru.wav")
+        // The shelf waits for all four: written side by side, one per core.
+        listOf(
+            Triple(rainV1, 392.0, 12),
+            Triple(rainV2, 440.0, 14),
+            Triple(station, 523.25, 10),
+            Triple(night, 329.63, 16),
+        ).parallelStream().forEach { (file, freq, seconds) ->
+            // A wrong length is a file cut short by the app dying mid-write.
+            if (file.length() != wavBytes(seconds)) writeWav(file, freq, seconds)
         }
-
-        val rainV1 = tone("sample_ame_v1.wav", 392.0, 12)
-        val rainV2 = tone("sample_ame_v2.wav", 440.0, 14)
-        val station = tone("sample_eki.wav", 523.25, 10)
-        val night = tone("sample_yoru.wav", 329.63, 16)
 
         library.addSongWithVersion(
             Song(
@@ -103,8 +108,50 @@ object SampleData {
         library.saveResume("song-sample-ame", "ver-sample-ame-1", 5_000)
     }
 
-    private fun writeWav(file: File, rootFreq: Double, seconds: Int) {
-        val sampleRate = 22050
+    private const val SAMPLE_RATE = 22050
+    private const val HEADER_BYTES = 44
+
+    internal fun wavBytes(seconds: Int): Long = HEADER_BYTES + 2L * SAMPLE_RATE * seconds
+
+    /**
+     * Adds one note to [out], starting [delaySec] into it: soft attack
+     * (25ms), warm Rhodes-like decay, and a gentle 2nd harmonic.
+     *
+     * The first launch waits for these files, and runs this before ART has
+     * compiled it, so every operation per sample counts. No sin/exp: the
+     * phase advances by rotating (sin, cos) and the decays by a constant
+     * factor, which gives the same samples from multiplications alone.
+     */
+    private fun addNote(out: DoubleArray, freq: Double, delaySec: Double) {
+        val first = (delaySec * SAMPLE_RATE).toInt() + 1
+        val start = first.toDouble() / SAMPLE_RATE - delaySec
+        val step = 2.0 * PI * freq / SAMPLE_RATE
+        val stepSin = sin(step)
+        val stepCos = cos(step)
+        var s = sin(2.0 * PI * freq * start)
+        var c = cos(2.0 * PI * freq * start)
+        var decay = 0.22 * exp(-start * 1.45)
+        val decayStep = exp(-1.45 / SAMPLE_RATE)
+        var harmonic = 0.22 * exp(-start * 2.5)
+        val harmonicStep = exp(-2.5 / SAMPLE_RATE)
+        val attackEnd = first + (0.025 * SAMPLE_RATE).toInt() + 1
+        for (i in first until out.size) {
+            // sin(2x) = 2 sin(x) cos(x)
+            var v = (s + harmonic * 2.0 * s * c) * decay
+            if (i < attackEnd) {
+                v *= minOf(1.0, (start + (i - first).toDouble() / SAMPLE_RATE) / 0.025)
+            }
+            out[i] += v
+            val nextS = s * stepCos + c * stepSin
+            c = c * stepCos - s * stepSin
+            s = nextS
+            decay *= decayStep
+            harmonic *= harmonicStep
+        }
+    }
+
+    internal fun writeWav(file: File, rootFreq: Double, seconds: Int) {
+        val sampleRate = SAMPLE_RATE
         val total = sampleRate * seconds
         // Gentle lo-fi electric-piano chord progression (4 chords, 2s each)
         // transposed relative to rootFreq (dropped an octave for warmth).
@@ -118,14 +165,14 @@ object SampleData {
         val chordFreqs = Array(chordSemitones.size) { c ->
             DoubleArray(4) { n -> base * 2.0.pow(chordSemitones[c][n] / 12.0) }
         }
-        val chordDur = 2.0
+        val chordSamples = 2 * sampleRate
         val stagger = 0.085 // soft arpeggio strum between chord tones
 
         FileOutputStream(file).use { out ->
             // 44-byte WAV header (PCM 16-bit mono).
             val byteRate = sampleRate * 2
             val dataSize = total * 2
-            val header = ByteArray(44)
+            val header = ByteArray(HEADER_BYTES)
             fun putInt(off: Int, v: Int) {
                 for (i in 0..3) header[off + i] = (v shr (8 * i)).toByte()
             }
@@ -141,44 +188,44 @@ object SampleData {
             "data".toByteArray().copyInto(header, 36)
             putInt(40, dataSize)
             out.write(header)
-            val buf = ByteArray(4096)
-            var written = 0
-            var i = 0
-            val totalSec = seconds.toDouble()
-            while (i < total) {
-                var n = 0
-                while (n + 1 < buf.size && i < total) {
-                    val t = i.toDouble() / sampleRate
-                    val chordIdx = ((t / chordDur).toInt()) % chordFreqs.size
-                    val localT = t - (t / chordDur).toInt() * chordDur
-                    val freqs = chordFreqs[chordIdx]
-                    var sample = 0.0
-                    for (k in 0..3) {
-                        val nt = localT - k * stagger
-                        if (nt > 0.0) {
-                            // Soft attack (25ms) + warm Rhodes-like decay.
-                            val attack = (nt / 0.025).coerceAtMost(1.0)
-                            val decay = exp(-nt * 1.45)
-                            val env = attack * decay
-                            val phase = 2.0 * PI * freqs[k] * nt
-                            // Fundamental + gentle 2nd harmonic for warmth.
-                            val tone = sin(phase) + 0.22 * sin(2.0 * phase) * exp(-nt * 2.5)
-                            sample += tone * env * 0.22
-                        }
-                    }
-                    // Smooth fade-in and fade-out at track boundaries (no clicks).
-                    val fadeIn = (t / 0.15).coerceAtMost(1.0)
-                    val fadeOut = ((totalSec - t) / 0.4).coerceIn(0.0, 1.0)
-                    val v = (sample * fadeIn * fadeOut * Short.MAX_VALUE)
-                        .toInt()
-                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                    buf[n] = v.toByte(); buf[n + 1] = (v shr 8).toByte()
-                    n += 2; i++
+            // The progression repeats: each chord is computed once.
+            val chords = chordFreqs.map { freqs ->
+                DoubleArray(chordSamples).also { chord ->
+                    freqs.forEachIndexed { k, freq -> addNote(chord, freq, k * stagger) }
                 }
-                out.write(buf, 0, n)
-                written += n
             }
-            check(written == dataSize)
+            val chordPcm = chords.map { chord ->
+                ByteArray(chordSamples * 2).also { pcm ->
+                    for (j in 0 until chordSamples) putSample(pcm, j, chord[j])
+                }
+            }
+            val fadeInEnd = (0.15 * sampleRate).toInt() + 1
+            val fadeOutStart = total - (0.4 * sampleRate).toInt() - 1
+            for (from in 0 until total step chordSamples) {
+                val index = (from / chordSamples) % chords.size
+                val count = minOf(chordSamples, total - from)
+                var pcm = chordPcm[index]
+                if (from < fadeInEnd || from + count > fadeOutStart) {
+                    // Smooth fade-in and fade-out at track boundaries (no clicks).
+                    pcm = pcm.copyOf()
+                    for (j in 0 until count) {
+                        val at = from + j
+                        if (at in fadeInEnd until fadeOutStart) continue
+                        val fadeIn = minOf(1.0, at.toDouble() / sampleRate / 0.15)
+                        val fadeOut = minOf(1.0, (total - at).toDouble() / sampleRate / 0.4)
+                        putSample(pcm, j, chords[index][j] * fadeIn * fadeOut)
+                    }
+                }
+                out.write(pcm, 0, count * 2)
+            }
         }
+    }
+
+    /** Writes [value] (-1..1) as the [index]th 16-bit little-endian sample. */
+    private fun putSample(pcm: ByteArray, index: Int, value: Double) {
+        val v = (value * Short.MAX_VALUE).toInt()
+            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+        pcm[2 * index] = v.toByte()
+        pcm[2 * index + 1] = (v shr 8).toByte()
     }
 }
