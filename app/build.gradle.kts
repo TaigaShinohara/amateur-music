@@ -28,8 +28,8 @@ android {
         applicationId = "com.taigashinohara.amateurmusic"
         minSdk = 26
         targetSdk = 37
-        versionCode = 18
-        versionName = "0.15.3"
+        versionCode = 19
+        versionName = "0.15.4"
     }
 
     signingConfigs {

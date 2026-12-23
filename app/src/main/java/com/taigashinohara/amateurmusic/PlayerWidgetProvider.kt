@@ -29,6 +29,8 @@ import com.taigashinohara.amateurmusic.ui.WaveTile
 /**
  * Widget: the last-played song (jacket when the file has one), a real
  * play/pause button and a next button, and a tap on the rest opens the app.
+ * Until a first song was played the buttons have nothing to act on, so they
+ * open the app too.
  *
  * The playback service publishes the now-playing state (title, song,
  * playing flag) on every track change and play/pause, so the face is right
@@ -90,7 +92,8 @@ class PlayerWidgetProvider : AppWidgetProvider() {
 
         fun buildViews(context: Context): RemoteViews {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            val title = prefs.getString("nowTitle", null) ?: "アマチュアミュージック"
+            val nowTitle = prefs.getString("nowTitle", null)
+            val title = nowTitle ?: "アマチュアミュージック"
             // The honest no-song state is "nothing played yet".
             val sub = prefs.getString("nowSub", null)?.takeIf { it.isNotEmpty() }
                 ?: "まだ聞いていません"
@@ -105,15 +108,23 @@ class PlayerWidgetProvider : AppWidgetProvider() {
                 R.id.widget_play,
                 if (playing) R.drawable.ic_pause else R.drawable.ic_play,
             )
-            views.setContentDescription(R.id.widget_play, if (playing) "一時停止" else "再生")
-            views.setOnClickPendingIntent(R.id.widget_play, broadcast(context, ACTION_TOGGLE, 1))
-            views.setOnClickPendingIntent(R.id.widget_next, broadcast(context, ACTION_NEXT, 2))
             val open = PendingIntent.getActivity(
                 context, 0,
                 Intent(context, MainActivity::class.java),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             views.setOnClickPendingIntent(R.id.widget_root, open)
+            if (nowTitle == null) {
+                for (button in intArrayOf(R.id.widget_play, R.id.widget_next)) {
+                    views.setContentDescription(button, "アプリを開く")
+                    views.setOnClickPendingIntent(button, open)
+                }
+            } else {
+                views.setContentDescription(R.id.widget_play, if (playing) "一時停止" else "再生")
+                views.setContentDescription(R.id.widget_next, "次の曲")
+                views.setOnClickPendingIntent(R.id.widget_play, broadcast(context, ACTION_TOGGLE, 1))
+                views.setOnClickPendingIntent(R.id.widget_next, broadcast(context, ACTION_NEXT, 2))
+            }
             return views
         }
 
