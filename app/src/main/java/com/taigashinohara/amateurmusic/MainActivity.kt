@@ -293,7 +293,12 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     private fun render() {
-        val snap = state.snapshot ?: return
+        val snap = state.snapshot
+        if (snap == null) {
+            // Still loading: a tapped tab answers at once, its list follows.
+            chrome.updateTabs(pendingWaiting = false)
+            return
+        }
         if (state.tab != 1 && audition.pendingId != null) {
             audition.stop()
         }
@@ -336,7 +341,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
             inboxList.view
         }
         chrome.showContent(list)
-        chrome.updateTabs(snap)
+        chrome.updateTabs(pendingWaiting = snap.pending.isNotEmpty())
         sheet.update(snap)
         chrome.updateMiniPlayer(snap)
     }

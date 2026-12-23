@@ -76,6 +76,7 @@ class AppChrome(
             setPadding(0, Ui.dp(activity, 10), 0, 0)
         })
         contentFrame.addView(loading)
+        updateTabs(pendingWaiting = false)
     }
 
     /** Puts [list] in the content area. Switching tabs swaps which list is
@@ -105,12 +106,14 @@ class AppChrome(
         applyContentPadding()
     }
 
-    /** Two tabs; the player lives in the mini player's expanded sheet. */
-    fun updateTabs(snap: LibrarySnapshot) {
+    /** Two tabs; the player lives in the mini player's expanded sheet.
+     *  [pendingWaiting]: files are waiting in 入れる (unknown, so false, until
+     *  the first snapshot lands). */
+    fun updateTabs(pendingWaiting: Boolean) {
         for (i in 0..1) {
             val tab = tabBar.findViewWithTag<LinearLayout>("tab-$i") ?: continue
             val active = i == state.tab
-            val waiting = i == 1 && snap.pending.isNotEmpty()
+            val waiting = i == 1 && pendingWaiting
             val color = if (active) Ui.TEXT else Ui.MUTED
             val iconBox = tab.getChildAt(0) as FrameLayout
             (iconBox.getChildAt(0) as ImageView).setImageDrawable(Ui.icon(activity, TAB_ICONS[i], color))
