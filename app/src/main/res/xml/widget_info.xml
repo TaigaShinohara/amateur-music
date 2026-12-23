@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- targetCell*: placed four cells wide, so a song title can be read.
+     previewLayout: the picker shows the face as it looks once placed.
+     Both are Android 12+; older launchers use minWidth and the app icon. -->
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:initialLayout="@layout/widget_player"
     android:minWidth="250dp"
     android:minHeight="48dp"
     android:minResizeWidth="180dp"
+    android:targetCellWidth="4"
+    android:targetCellHeight="1"
+    android:previewLayout="@layout/widget_player"
     android:updatePeriodMillis="0"
     android:resizeMode="horizontal" />
