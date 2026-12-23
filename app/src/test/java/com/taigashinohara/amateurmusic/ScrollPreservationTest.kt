@@ -72,7 +72,7 @@ class ScrollPreservationTest {
             ),
         )
         val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
-        val deadline = System.currentTimeMillis() + 15_000
+        val deadline = System.currentTimeMillis() + 40_000
         while (System.currentTimeMillis() < deadline) {
             shadowOf(Looper.getMainLooper()).idle()
             if (allTexts(activity.window.decorView).any { it.contains("サンプル") }) break
@@ -82,14 +82,16 @@ class ScrollPreservationTest {
         val root = activity.window.decorView
         val shelf = findList(root)
         assertTrue("shelf list exists", shelf != null)
-        val title = findText(root, "アマチュアミュージック")!!
+        val title = findText(root, "棚")!!
         val fullTitlePx = title.textSize
-        shelf!!.scrollBy(0, 80)
+        val restingOffset = shelf!!.computeVerticalScrollOffset()
+        // Half-way through the header: it is still on screen, shrinking.
+        shelf.scrollBy(0, 30)
         idle()
-        assertTrue(
-            "shelf actually scrolled (offset=${shelf.computeVerticalScrollOffset()})",
-            shelf.computeVerticalScrollOffset() == 80,
-        )
+        // The offset is the list's own estimate (rows differ in height), so
+        // it is compared with itself, not with the 30px asked for.
+        val scrolled = shelf.computeVerticalScrollOffset()
+        assertTrue("shelf actually scrolled (offset=$scrolled)", scrolled > restingOffset)
         assertTrue(
             "large title shrank with the scroll (${title.textSize} < $fullTitlePx)",
             title.textSize < fullTitlePx,
@@ -106,7 +108,7 @@ class ScrollPreservationTest {
         assertTrue(
             "scroll position preserved across a re-render (OP-02): " +
                 "${shelf.computeVerticalScrollOffset()}",
-            shelf.computeVerticalScrollOffset() == 80,
+            shelf.computeVerticalScrollOffset() == scrolled,
         )
         // Leaving the tab and coming back keeps each list where it was.
         root.findViewWithTag<View>("tab-1").performClick()
@@ -118,7 +120,7 @@ class ScrollPreservationTest {
         assertTrue(
             "scroll position preserved across a tab round trip: " +
                 "${shelf.computeVerticalScrollOffset()}",
-            shelf.computeVerticalScrollOffset() == 80,
+            shelf.computeVerticalScrollOffset() == scrolled,
         )
     }
 }

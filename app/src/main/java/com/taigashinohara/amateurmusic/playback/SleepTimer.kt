@@ -14,27 +14,22 @@ object SleepTimer {
     /** Remaining milliseconds until [deadlineMs], clamped to >= 0. */
     fun remainingMs(nowMs: Long, deadlineMs: Long): Long = (deadlineMs - nowMs).coerceAtLeast(0L)
 
-    /** Live countdown label for an active sleep timer. */
+    /** What the button says while no timer runs. */
+    const val OFF_LABEL = "タイマー"
+
+    /** The timer button: its name while off, what is left while on. The moon
+     *  beside it says which timer this is. */
     fun activeLabel(
         nowMs: Long,
         deadlineMs: Long?,
         endOfTrack: Boolean = false,
     ): String {
-        if (endOfTrack) return "この曲の終わりで止まる"
-        if (deadlineMs == null) return "スリープタイマー"
+        if (endOfTrack) return "曲の終わり"
+        if (deadlineMs == null) return OFF_LABEL
         val remMs = remainingMs(nowMs, deadlineMs)
         val totalSec = ((remMs + 999L) / 1_000L).coerceAtLeast(0L)
         val mins = totalSec / 60L
         val secs = totalSec % 60L
-        return "あと%d:%02dで止まる".format(mins, secs)
-    }
-
-    fun label(minutes: Int?): String = when (minutes) {
-        null -> "スリープタイマー"
-        END_OF_TRACK -> "この曲の終わりで止まる"
-        // The label states the state only; it does not re-explain the
-        // operation (タップで変更) on every display. The tappable look and one
-        // cycle through the options teach it.
-        else -> "あと${minutes}分で止まる"
+        return "あと%d:%02d".format(mins, secs)
     }
 }

@@ -180,11 +180,10 @@ class ListVirtualizationTest {
         val ver = SongVersion("ver-0", "s", "v1", "file:///x.wav", "x.wav", 60_000)
         return SheetState(
             song = song, swv = SongWithVersions(song, listOf(ver)), current = ver,
-            isPlaying = false, positionMs = 0, sheetTab = tab, sleepLabel = "スリープタイマー",
+            isPlaying = false, positionMs = 0, sheetTab = tab, sleepLabel = "タイマー",
             queueEntries = queue,
             historyEntries = listOf(HistoryEntryView("s", "S", "2026/12/01")),
             shuffleOn = false, reorderEnabled = true, repeatMode = 0, speed = 1.0f,
-            volumeMax = 15, volumeLevel = 5, crossfadeOn = false,
             artworkBitmap = null, lrcLines = null, lrcIndex = -1,
         )
     }

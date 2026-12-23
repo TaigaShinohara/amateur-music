@@ -1,5 +1,6 @@
 package com.taigashinohara.amateurmusic.app
 
+import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -8,10 +9,13 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.media3.common.Player
+import com.taigashinohara.amateurmusic.R
 import com.taigashinohara.amateurmusic.data.LibrarySnapshot
 import com.taigashinohara.amateurmusic.ui.Motion
-import com.taigashinohara.amateurmusic.ui.PlayPauseDrawable
 import com.taigashinohara.amateurmusic.ui.Ui
+import com.taigashinohara.amateurmusic.ui.WaveSource
+import com.taigashinohara.amateurmusic.ui.WaveTile
+import com.taigashinohara.amateurmusic.ui.WaveView
 
 /**
  * The screen's fixed furniture: the content area (which always ends above
@@ -23,6 +27,7 @@ class AppChrome(
     private val env: AppEnv,
     private val playback: PlaybackController,
     private val artwork: ArtworkLoader,
+    private val waves: WaveSource,
     /** The mini player's tap: open the player sheet. */
     private val onOpenSheet: () -> Unit,
 ) {
@@ -45,6 +50,7 @@ class AppChrome(
 
     private var miniPlayView: ImageView? = null
     private var miniPlayShowingPlaying: Boolean? = null
+    private var miniWaveView: WaveView? = null
     private var miniVisible = false
 
     /** The mini player's content-padding animator, so a flip mid-animation
@@ -101,31 +107,35 @@ class AppChrome(
 
     /** Two tabs; the player lives in the mini player's expanded sheet. */
     fun updateTabs(snap: LibrarySnapshot) {
-        val glyphs = listOf("♫", "⬇")
         for (i in 0..1) {
-            val tv = tabBar.findViewWithTag<TextView>("tab-$i") ?: continue
+            val tab = tabBar.findViewWithTag<LinearLayout>("tab-$i") ?: continue
             val active = i == state.tab
-            val dot = if (i == 1 && snap.pending.isNotEmpty()) " ●" else ""
-            // Icon larger than its label, Apple Music tab proportions.
-            val label = glyphs[i] + "\n" + listOf("棚", "入れる")[i] + dot
-            val span = android.text.SpannableString(label)
-            span.setSpan(
-                android.text.style.RelativeSizeSpan(1.7f), 0, glyphs[i].length,
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-            )
-            tv.text = span
-            tv.setTextColor(if (active) Ui.ACCENT else Ui.MUTED)
-            tv.setTypeface(tv.typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+            val waiting = i == 1 && snap.pending.isNotEmpty()
+            val color = if (active) Ui.TEXT else Ui.MUTED
+            val iconBox = tab.getChildAt(0) as FrameLayout
+            (iconBox.getChildAt(0) as ImageView).setImageDrawable(Ui.icon(activity, TAB_ICONS[i], color))
+            iconBox.getChildAt(1).visibility = if (waiting) View.VISIBLE else View.GONE
+            (tab.getChildAt(1) as TextView).apply {
+                setTextColor(color)
+                typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            }
+            tab.isSelected = active
+            tab.contentDescription = TAB_LABELS[i] + if (waiting) "、未確定あり" else ""
         }
     }
 
-    /** Between renders: the mini player's play/pause glyph follows the player. */
-    fun syncPlayGlyph(player: Player, playing: Boolean) {
-        if (miniPlayView != null && playing != miniPlayShowingPlaying) {
-            miniPlayShowingPlaying = playing
-            miniPlayView?.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
-            miniPlayView?.contentDescription = if (playing) "一時停止" else "再生"
-        }
+    /** Between renders: the mini player's button and waveform follow the player. */
+    fun syncWithPlayer(player: Player, playing: Boolean) {
+        val play = miniPlayView ?: return
+        if (playing != miniPlayShowingPlaying) showMiniPlaying(play, playing)
+        val total = player.duration
+        if (total > 0) miniWaveView?.fraction = player.currentPosition.toFloat() / total
+    }
+
+    private fun showMiniPlaying(play: ImageView, playing: Boolean) {
+        miniPlayShowingPlaying = playing
+        Ui.showPlaying(play, playing, Ui.TEXT)
+        miniWaveView?.colors(if (playing) Ui.LIVE else Ui.TEXT)
     }
 
     fun cancelAnimations() {
@@ -186,21 +196,15 @@ class AppChrome(
 
     // ---------- rendering ----------
 
-    /** Apple Music–style tab bar: translucent surface, hairline on top, red selection. */
+    /** Two tabs on the page color, set off by a hairline. */
     private fun buildTabBar(): FrameLayout {
         val container = FrameLayout(activity).apply {
-            setBackgroundColor(Ui.TAB_BAR_BG)
+            setBackgroundColor(Ui.BG)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(activity, TAB_BAR_DP),
             ).apply { gravity = Gravity.BOTTOM }
         }
-        val hairline = View(activity).apply {
-            setBackgroundColor(Ui.HAIRLINE)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(activity, 1),
-            ).apply { gravity = Gravity.TOP }
-        }
-        container.addView(hairline)
+        container.addView(Ui.hairline(activity))
         val bar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -208,40 +212,49 @@ class AppChrome(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
         }
-        listOf("棚", "入れる").forEachIndexed { i, label ->
-            val tv = Ui.text(activity, label, Ui.TYPE_MICRO, Ui.MUTED, bold = false).apply {
+        TAB_LABELS.forEachIndexed { i, label ->
+            val tab = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                tag = "tab-$i"
+                Motion.pressable(this, 0)
                 setOnClickListener { state.tab = i; env.screen.render() }
             }
-            Motion.pressable(tv, 0)
-            tv.tag = "tab-$i"
-            bar.addView(tv)
+            val iconBox = FrameLayout(activity)
+            iconBox.addView(ImageView(activity), FrameLayout.LayoutParams(
+                Ui.dp(activity, 24), Ui.dp(activity, 24), Gravity.CENTER,
+            ))
+            // Files are waiting in 入れる.
+            iconBox.addView(View(activity).apply {
+                background = Ui.card(activity, Ui.RADIUS_PILL, Ui.TEXT)
+            }, FrameLayout.LayoutParams(
+                Ui.dp(activity, 8), Ui.dp(activity, 8), Gravity.TOP or Gravity.END,
+            ))
+            tab.addView(iconBox, LinearLayout.LayoutParams(Ui.dp(activity, 40), Ui.dp(activity, 26)))
+            tab.addView(Ui.text(activity, label, Ui.TYPE_MICRO, Ui.MUTED), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
+            bar.addView(tab)
         }
         container.addView(bar)
         return container
     }
 
     /**
-     * Mini player: the bar floating just above the tab bar — small artwork,
-     * title, play/pause; tap opens the expanded player sheet. Shown whenever
-     * something is loaded, except while the sheet itself is open.
-     * Plain Views have no real background blur, so the surface is a
-     * near-opaque tint with a hairline edge (same as the tab bar).
+     * Mini player: the bar just above the tab bar — song tile, title over its
+     * waveform, play/pause; tap opens the player sheet. Shown while something
+     * is loaded, except while the sheet is open or the shelf's 続きから card
+     * is saying the same thing.
      */
     private fun buildMiniPlayer(): LinearLayout {
         val bar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = Ui.dp(activity, Ui.RADIUS_TILE).toFloat()
-                setColor(Ui.MINI_BG)
-                setStroke(1, Ui.HAIRLINE)
-            }
-            elevation = Ui.dp(activity, 8).toFloat()
+            background = Ui.card(activity, Ui.RADIUS_TILE, Ui.SURFACE)
             setPadding(
                 Ui.dp(activity, 8), Ui.dp(activity, 8),
-                Ui.dp(activity, 8), Ui.dp(activity, 8),
+                Ui.dp(activity, 6), Ui.dp(activity, 8),
             )
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(activity, MINI_HEIGHT_DP),
@@ -265,7 +278,7 @@ class AppChrome(
     fun updateMiniPlayer(snap: LibrarySnapshot) {
         val version = state.currentVersionId?.let { snap.version(it) }
         val song = version?.let { snap.song(it.songId) }?.song
-        val shouldShow = !state.sheetOpen && song != null
+        val shouldShow = !state.sheetOpen && !state.resumeCardShown && song != null
         // Visibility flips are animated (the bar slides up from below the tab
         // bar while the content padding travels with it); a flip back
         // mid-animation reverses from the current position.
@@ -302,73 +315,52 @@ class AppChrome(
             }
         }
         miniPlayView = null
-        if (song == null) return
+        miniWaveView = null
+        if (version == null || song == null) return
         miniPlayer.removeAllViews()
-        // The embedded jacket replaces the color tile here too, once
-        // extraction has landed it in the cache.
-        val miniBitmap = version?.let { artwork.bitmap(it.id) }
-        if (miniBitmap != null) {
-            miniPlayer.addView(android.widget.ImageView(activity).apply {
-                setImageBitmap(miniBitmap)
-                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-                clipToOutline = true
-                outlineProvider = object : android.view.ViewOutlineProvider() {
-                    override fun getOutline(view: View, outline: android.graphics.Outline) {
-                        outline.setRoundRect(
-                            0, 0, view.width, view.height,
-                            Ui.dp(activity, Ui.RADIUS_TILE).toFloat(),
-                        )
-                    }
-                }
-                layoutParams = LinearLayout.LayoutParams(
-                    Ui.dp(activity, 42), Ui.dp(activity, 42),
-                )
-            })
-        } else {
-            miniPlayer.addView(Ui.artwork(activity, song.id, 42, Ui.RADIUS_TILE).apply {
-                layoutParams = LinearLayout.LayoutParams(Ui.dp(activity, 42), Ui.dp(activity, 42))
-            })
-        }
+        val wave = waves.get(version.uri)
+        if (wave == null) waves.request(version.uri)
+        // The file's own jacket, when it has one, stands in for the tile.
+        val jacket = artwork.bitmap(version.id)
+        miniPlayer.addView(
+            if (jacket != null) Ui.jacket(activity, jacket, 44)
+            else WaveTile(activity).apply { bind(song.id, wave) },
+            LinearLayout.LayoutParams(Ui.dp(activity, 44), Ui.dp(activity, 44)),
+        )
         val texts = Ui.column(activity).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(Ui.dp(activity, 10), 0, Ui.dp(activity, 6), 0)
+            setPadding(Ui.dp(activity, 12), 0, Ui.dp(activity, 6), 0)
         }
-        texts.addView(Ui.text(activity, song.title, 15f, Ui.TEXT, bold = true).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        val sub = listOf(song.service, Ui.formatDate(song.createdAtMs))
-            .filter { it.isNotEmpty() }.joinToString(" ・ ")
-        texts.addView(Ui.text(activity, sub, 12f, Ui.MUTED).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
+        texts.addView(Ui.line(activity, song.title, Ui.TYPE_LABEL, Ui.TEXT, bold = true))
+        val player = playback.activePlayer()
+        val total = player?.duration?.takeIf { it > 0 } ?: version.durationMs
+        val position = player?.takeIf { it.mediaItemCount > 0 }?.currentPosition
+            ?: snap.resume?.takeIf { it.songId == version.songId }?.positionMs ?: 0L
+        val waveView = WaveView(activity, barDp = 2, gapDp = 2).apply {
+            this.wave = wave
+            fraction = if (total > 0) position.toFloat() / total else 0f
+        }
+        miniWaveView = waveView
+        texts.addView(waveView, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(activity, 18),
+        ).apply { topMargin = Ui.dp(activity, 2) })
         miniPlayer.addView(texts)
-        val playing = playback.activePlayer()?.isPlaying == true
-        val play = ImageView(activity).apply {
-            setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
-            contentDescription = if (playing) "一時停止" else "再生"
-            tag = "miniplaybtn"
-            layoutParams = LinearLayout.LayoutParams(
-                Ui.dp(activity, 52), ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            setPadding(
-                Ui.dp(activity, 14), Ui.dp(activity, 10),
-                Ui.dp(activity, 14), Ui.dp(activity, 10),
-            )
-            setOnClickListener { playback.togglePlayPause() }
-        }
-        Motion.pressable(play, -1)
+        val play = Ui.iconButton(activity, R.drawable.ic_play, "再生", iconDp = 26) {
+            playback.togglePlayPause()
+        }.apply { tag = "miniplaybtn" }
+        showMiniPlaying(play, player?.isPlaying == true)
         miniPlayView = play
-        miniPlayShowingPlaying = playing
         miniPlayer.addView(play)
     }
 
     companion object {
         // Bar geometry shared by the tab bar, the mini player and the
         // content insets, so the three can never drift into overlap.
-        const val TAB_BAR_DP = 62
-        const val MINI_HEIGHT_DP = 58
+        const val TAB_BAR_DP = 64
+        const val MINI_HEIGHT_DP = 60
         const val MINI_GAP_DP = 8
+
+        private val TAB_LABELS = listOf("棚", "入れる")
+        private val TAB_ICONS = listOf(R.drawable.ic_shelf, R.drawable.ic_inbox)
     }
 }

@@ -38,7 +38,7 @@ class SongActions(
         val snap = state.snapshot ?: return
         val swv = snap.song(songId) ?: return
         val song = swv.song
-        val starLabel = if (song.starred) "★ お気に入りを外す" else "★ お気に入りに入れる"
+        val starLabel = if (song.starred) "残す曲から外す" else "残す曲にする"
         AlertDialog.Builder(activity)
             .setTitle(song.title)
             .setItems(arrayOf("次に再生", "あとで再生", starLabel, "共有")) { _, which ->
@@ -50,6 +50,45 @@ class SongActions(
                 }
             }
             .setNegativeButton("閉じる", null)
+            .show().apply { styleDialogButtons() }
+    }
+
+    /** The player sheet's 「…」. */
+    fun showSheetMenu(song: Song, version: SongVersion) {
+        val crossfade = env.prefs().getBoolean("crossfade", false)
+        val entries = listOf<Pair<String, () -> Unit>>(
+            "編集" to { editSongText(song) },
+            "共有" to { shareSong(song, version) },
+            (if (crossfade) "クロスフェードをオフにする" else "クロスフェードをオンにする") to {
+                // The service reads the pref live.
+                env.prefs().edit().putBoolean("crossfade", !crossfade).apply()
+            },
+            "${version.label}を外す" to { confirmUnbundle(version) },
+            "この曲を削除" to { confirmDeleteSong(song) },
+        )
+        AlertDialog.Builder(activity)
+            .setTitle(song.title)
+            .setItems(entries.map { it.first }.toTypedArray()) { _, which -> entries[which].second() }
+            .setNegativeButton("閉じる", null)
+            .show().apply { styleDialogButtons() }
+    }
+
+    /** An inbox file's 「…」. */
+    fun showPendingMenu(item: PendingItem) {
+        AlertDialog.Builder(activity)
+            .setTitle(item.title.ifBlank { item.fileName })
+            .setItems(arrayOf("破棄する")) { _, _ -> confirmDiscardPending(item) }
+            .setNegativeButton("閉じる", null)
+            .show().apply { styleDialogButtons() }
+    }
+
+    /** 「ほかの曲を選ぶ」 for an inbox file. */
+    fun pickSong(onPicked: (songId: String) -> Unit) {
+        val songs = state.snapshot?.songs?.map { it.song }?.sortedByDescending { it.createdAtMs } ?: return
+        AlertDialog.Builder(activity)
+            .setTitle("どの曲に足しますか")
+            .setItems(songs.map { it.title }.toTypedArray()) { _, which -> onPicked(songs[which].id) }
+            .setNegativeButton("やめる", null)
             .show().apply { styleDialogButtons() }
     }
 

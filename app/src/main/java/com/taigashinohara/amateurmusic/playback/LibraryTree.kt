@@ -14,7 +14,7 @@ import com.taigashinohara.amateurmusic.data.SongWithVersions
  * this app's minimal structure agree on "few taps to music"):
  *   root
  *   ├─ すべての曲   (every song, newest first)
- *   ├─ ★の曲        (starred)
+ *   ├─ 残す曲        (starred)
  *   └─ 最近作った   (the 20 newest)
  * Leaves are playable items whose mediaId is the song's latest version
  * id — the same id the in-app queue uses, so a queue started from the
@@ -36,7 +36,7 @@ object LibraryTree {
 
     fun categoryItems(): List<MediaItem> = listOf(
         folder(ALL_ID, "すべての曲"),
-        folder(STARRED_ID, "★の曲"),
+        folder(STARRED_ID, "残す曲"),
         folder(RECENT_ID, "最近作った"),
     )
 

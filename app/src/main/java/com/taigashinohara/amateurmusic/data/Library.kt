@@ -180,7 +180,7 @@ class Library(private val dao: LibraryDao) {
         if (targetSongId != null) {
             val target = snap.song(targetSongId) ?: return
             songId = targetSongId
-            label = "v${(target.versions.mapNotNull { labelNumber(it.label) }.maxOrNull() ?: 0) + 1}"
+            label = nextVersionLabel(target.versions)
             if (item.lyrics.isNotEmpty() || item.prompt.isNotEmpty() || item.service.isNotEmpty() || item.model.isNotEmpty()) {
                 dao.updateSong(
                     target.song.copy(
@@ -411,6 +411,10 @@ class Library(private val dao: LibraryDao) {
     fun addPending(item: PendingItem) = dao.upsertPending(item.toEntity())
 
     companion object {
+        /** The label the next file joining these versions will get. */
+        fun nextVersionLabel(versions: List<SongVersion>): String =
+            "v${(versions.mapNotNull { labelNumber(it.label) }.maxOrNull() ?: 0) + 1}"
+
         fun labelNumber(label: String): Int? = Regex("""\d+""").find(label)?.value?.toIntOrNull()
     }
 }

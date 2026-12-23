@@ -19,12 +19,13 @@ import com.taigashinohara.amateurmusic.app.ImportController
 import com.taigashinohara.amateurmusic.app.PlaybackController
 import com.taigashinohara.amateurmusic.app.PlaybackEvents
 import com.taigashinohara.amateurmusic.app.QueueController
+import com.taigashinohara.amateurmusic.app.ScreenHost
 import com.taigashinohara.amateurmusic.app.SheetController
 import com.taigashinohara.amateurmusic.app.SongActions
-import com.taigashinohara.amateurmusic.app.ScreenHost
+import com.taigashinohara.amateurmusic.app.WaveformLoader
 import com.taigashinohara.amateurmusic.data.Library
-import com.taigashinohara.amateurmusic.data.LibraryStore
 import com.taigashinohara.amateurmusic.data.LibrarySnapshot
+import com.taigashinohara.amateurmusic.data.LibraryStore
 import com.taigashinohara.amateurmusic.data.PendingItem
 import com.taigashinohara.amateurmusic.data.SampleData
 import com.taigashinohara.amateurmusic.data.Song
@@ -34,10 +35,10 @@ import com.taigashinohara.amateurmusic.ui.InboxList
 import com.taigashinohara.amateurmusic.ui.InboxState
 import com.taigashinohara.amateurmusic.ui.ScreenCallbacks
 import com.taigashinohara.amateurmusic.ui.ShelfActions
-import com.taigashinohara.amateurmusic.ui.ShelfList
-import com.taigashinohara.amateurmusic.ui.ShelfState
 import com.taigashinohara.amateurmusic.ui.ShelfFilter
+import com.taigashinohara.amateurmusic.ui.ShelfList
 import com.taigashinohara.amateurmusic.ui.ShelfSort
+import com.taigashinohara.amateurmusic.ui.ShelfState
 import com.taigashinohara.amateurmusic.ui.Ui
 import java.util.concurrent.Executors
 
@@ -55,6 +56,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     private lateinit var importer: ImportController
     private lateinit var audition: AuditionController
     private lateinit var artwork: ArtworkLoader
+    private lateinit var waves: WaveformLoader
     private lateinit var sheet: SheetController
     private lateinit var chrome: AppChrome
 
@@ -85,14 +87,19 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
     }
 
     private val playbackEvents = object : PlaybackEvents {
-        override fun onIsPlayingChanged(isPlaying: Boolean) = sheet.onIsPlayingChanged(isPlaying)
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying) state.playerTouched = true
+            // Red follows the sound: the shelf row, the mini player, the sheet.
+            scheduleRender()
+        }
 
         override fun onTrackChanged() = sheet.onTrackChanged()
 
         override fun onPollTick(player: Player?) {
+            audition.pendingId?.let { inboxList.syncAudition(it, audition.fraction) }
             if (player == null) return
             val playing = player.isPlaying
-            chrome.syncPlayGlyph(player, playing)
+            chrome.syncWithPlayer(player, playing)
             sheet.syncWithPlayer(player, playing)
         }
     }
@@ -146,12 +153,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         env.screen = screenHost
         importer = ImportController(env)
         artwork = ArtworkLoader(env)
+        waves = WaveformLoader(env)
         audition = AuditionController(env) { playback.activePlayer() }
         playback = PlaybackController(env, audition, artwork, playbackEvents)
         queueCtl = QueueController(env, playback, audition)
         playback.queue = queueCtl
-        sheet = SheetController(env, playback, artwork, this)
-        chrome = AppChrome(env, playback, artwork) { sheet.open() }
+        sheet = SheetController(env, playback, artwork, waves, this)
+        chrome = AppChrome(env, playback, artwork, waves) { sheet.open() }
         actions = SongActions(env, playback, queueCtl, audition)
         // Rotation recreates the activity; the selected tab / sheet survive
         // through the saved state. The sleep timer does not need it: it
@@ -172,7 +180,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         root.addView(chrome.miniPlayer)
         root.addView(chrome.tabBar)
         // The expanded player sheet is the topmost layer: it covers the
-        // tabs and the mini player while open (Apple Music style) and
+        // tabs and the mini player while open and
         // supports smooth vertical drag-to-dismiss.
         root.addView(sheet.frame)
         shelfList = ShelfList(this, this, shelfActions)
@@ -234,6 +242,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         importer.stop()
         playback.release()
         audition.release()
+        waves.release()
         io.shutdown()
         super.onDestroy()
     }
@@ -290,7 +299,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         }
         val focusSearchNow = state.justOpenedSearch
         state.justOpenedSearch = false
-        val currentSongId = state.currentVersionId?.let { snap.version(it)?.songId }
+        val player = playback.activePlayer()
+        val playing = player?.isPlaying == true
+        if (playing) state.playerTouched = true
+        val resume = snap.resume
+        state.resumeCardShown = state.tab == 0 && state.searchQuery.isBlank() &&
+            !state.playerTouched && resume != null && resume.positionMs > 0L &&
+            resume.versionId == state.currentVersionId
         val list = if (state.tab == 0) {
             shelfList.update(
                 ShelfState(
@@ -298,18 +313,13 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     filter = state.filter,
                     permissionAsked = prefs().getBoolean("permissionAsked", false),
                     hasPermission = importer.hasAudioPermission(),
-                    // Hide the 「続きから」 card while searching, while the mini
-                    // player is already showing the same song, or on fresh
-                    // launch before any playback has occurred.
-                    hideResumeCard = state.searchQuery.isNotBlank() ||
-                        (snap.resume != null && (
-                            snap.resume.songId == state.loadedSongId ||
-                                snap.resume.songId == currentSongId ||
-                                snap.resume.positionMs <= 0L
-                            )),
+                    hideResumeCard = !state.resumeCardShown,
                     searchOpen = state.searchOpen,
                     searchQuery = state.searchQuery,
                     sort = state.sort,
+                    playingSongId = state.currentVersionId?.takeIf { playing }
+                        ?.let { snap.version(it)?.songId },
+                    waves = waves,
                 ),
                 focusSearch = focusSearchNow,
             )
@@ -320,6 +330,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
                     snap = snap,
                     auditioningPendingId = audition.pendingId,
                     isAuditionPlaying = audition.isPlaying,
+                    waves = waves,
                 ),
             )
             inboxList.view
@@ -334,6 +345,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         // Play in place: the tapped song starts where the user is (shelf /
         // inbox) and the mini player appears with it; tapping the mini player
         // opens the player sheet.
+        state.playerTouched = true
         playback.requestPlaySong(songId)
     }
 
@@ -355,15 +367,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onToggleRepeat() = playback.toggleRepeat()
 
-    override fun onSeekBy(deltaMs: Long) = playback.seekBy(deltaMs)
+    override fun onSeekBy(deltaMs: Long) {
+        state.playerTouched = true
+        playback.seekBy(deltaMs)
+    }
 
     override fun onSpeedTap() = playback.cycleSpeed()
 
-    override fun onVolumeChange(level: Int) = playback.setVolume(level)
-
     override fun onSheetTab(index: Int) = sheet.setTab(index)
-
-    override fun onCrossfadeToggle() = sheet.toggleCrossfade()
 
     // --- queue editing ---------------------------------------------
 
@@ -375,15 +386,14 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onSongLongPress(songId: String) = actions.showSongMenu(songId)
 
-    override fun onDeleteSong(song: Song) = actions.confirmDeleteSong(song)
-
-    override fun onDiscardPending(item: PendingItem) = actions.confirmDiscardPending(item)
-
     override fun onSelectVersion(versionId: String) = playback.selectVersion(versionId)
 
     override fun onToggleStar(songId: String) = actions.toggleStar(songId)
 
-    override fun onSeekTo(positionMs: Long) = playback.seekTo(positionMs)
+    override fun onSeekTo(positionMs: Long) {
+        state.playerTouched = true
+        playback.seekTo(positionMs)
+    }
 
     override fun onSleepTimerTap() = actions.showSleepTimerDialog()
 
@@ -393,9 +403,11 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onPermissionSettings() = importer.onPermissionSettings()
 
-    override fun onUnbundleVersion(version: SongVersion) = actions.confirmUnbundle(version)
+    override fun onSheetMenu(song: Song, version: SongVersion) = actions.showSheetMenu(song, version)
 
-    override fun onEditSongText(song: Song) = actions.editSongText(song)
+    override fun onPendingMenu(item: PendingItem) = actions.showPendingMenu(item)
+
+    override fun onPickSong(onPicked: (songId: String) -> Unit) = actions.pickSong(onPicked)
 
     override fun onPastePending(item: PendingItem) = actions.editPendingText(item)
 
@@ -410,15 +422,6 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
         /** Log tag for connection diagnostics: every connection failure lands
          *  here with its full exception. */
         const val TAG = "AmateurPlayback"
-
-        /** Play-history rows shown in the sheet's つぎ segment. */
-        const val HISTORY_ROWS = 10
-
-        // Bar geometry shared by the tab bar, the mini player and the
-        // content insets, so the three can never drift into overlap.
-        const val TAB_BAR_DP = 62
-        const val MINI_HEIGHT_DP = 58
-        const val MINI_GAP_DP = 8
 
         /** A controller connection that has neither succeeded nor failed
          *  within this window counts as stuck and is retried. */

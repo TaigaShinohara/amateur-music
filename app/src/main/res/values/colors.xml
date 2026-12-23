@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Widget palette (DR-08): the widget follows the system day/night mode
+<!-- Widget and dialog palette, same values as Ui: it follows the system day/night mode
      through values/ + values-night/ instead of one fixed white face. -->
 <resources>
     <color name="widget_bg">#FFFFFF</color>
     <color name="widget_text">#000000</color>
-    <color name="widget_muted">#76767C</color>
+    <color name="widget_muted">#636368</color>
+    <color name="dialog_bg">#FFFFFF</color>
 </resources>

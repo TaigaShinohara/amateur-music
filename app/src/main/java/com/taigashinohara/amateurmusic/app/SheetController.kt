@@ -4,7 +4,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
-import android.widget.SeekBar
 import android.widget.TextView
 import androidx.media3.common.Player
 import com.taigashinohara.amateurmusic.data.LibrarySnapshot
@@ -15,7 +14,6 @@ import com.taigashinohara.amateurmusic.playback.QueueOps
 import com.taigashinohara.amateurmusic.playback.SleepTimer
 import com.taigashinohara.amateurmusic.ui.HistoryEntryView
 import com.taigashinohara.amateurmusic.ui.Motion
-import com.taigashinohara.amateurmusic.ui.PlayPauseDrawable
 import com.taigashinohara.amateurmusic.ui.QueueEntryView
 import com.taigashinohara.amateurmusic.ui.SheetDragLayout
 import com.taigashinohara.amateurmusic.ui.SheetHost
@@ -24,6 +22,8 @@ import com.taigashinohara.amateurmusic.ui.SheetState
 import com.taigashinohara.amateurmusic.ui.SpringDriver
 import com.taigashinohara.amateurmusic.ui.SpringValue
 import com.taigashinohara.amateurmusic.ui.Ui
+import com.taigashinohara.amateurmusic.ui.WaveSeekBar
+import com.taigashinohara.amateurmusic.ui.WaveSource
 
 /**
  * The expanded player sheet: the full-screen layer above the tabs and the
@@ -37,6 +37,7 @@ class SheetController(
     private val env: AppEnv,
     private val playback: PlaybackController,
     private val artwork: ArtworkLoader,
+    private val waves: WaveSource,
     cb: com.taigashinohara.amateurmusic.ui.ScreenCallbacks,
 ) {
     private val activity = env.activity
@@ -47,11 +48,6 @@ class SheetController(
      *  in flight — the logical [AppState.sheetOpen] flips only when it lands. */
     private var sheetDriver: SpringDriver? = null
     private var sheetClosing = false
-
-    /** The scale the sheet's artwork animates FROM on the next sheet render
-     *  (the previous resting scale); set when the play state flips and
-     *  consumed by [render]. */
-    private var artScaleFrom: Float? = null
 
     /** Last highlighted LRC line, so the poll updates the highlight and
      *  scrolls only when the sung line actually changes. */
@@ -83,17 +79,6 @@ class SheetController(
         sheetDriver?.cancel()
     }
 
-    fun onIsPlayingChanged(isPlaying: Boolean) {
-        // The artwork scale animation starts HERE, in the state-change
-        // callback: render() picks the previous resting scale up and animates
-        // from it (in the poll the listener's own rebuild would already have
-        // replaced the artwork at its final scale).
-        if (state.sheetOpen) {
-            artScaleFrom = if (isPlaying) 0.86f else 1f
-            env.screen.scheduleRender()
-        }
-    }
-
     /** A new song: recompute the sung line. */
     fun onTrackChanged() {
         lastLrcIndex = -2
@@ -104,18 +89,11 @@ class SheetController(
         env.screen.render()
     }
 
-    fun toggleCrossfade() {
-        val now = !env.prefs().getBoolean("crossfade", false)
-        env.prefs().edit().putBoolean("crossfade", now).apply()
-        env.screen.render()
-    }
-
     /** Between renders: the play/pause glyph, the scrubber and times, the
      *  sleep-timer countdown and the sung lyrics line follow the player. */
     fun syncWithPlayer(c: Player, playing: Boolean) {
         if (!state.sheetOpen) return
-        val seek = frame.findViewWithTag<SeekBar>("seek")
-        val remain = frame.findViewWithTag<TextView>("remain")
+        val seek = frame.findViewWithTag<WaveSeekBar>("seek")
         val elapsed = frame.findViewWithTag<TextView>("elapsed")
         val play = frame.findViewWithTag<ImageView>("playbtn")
         val dragging = seek?.isPressed == true
@@ -124,17 +102,13 @@ class SheetController(
             if (dur > 0 && seek.max != dur.toInt()) seek.max = dur.toInt()
             seek.progress = c.currentPosition.toInt()
         }
-        if (!dragging) {
-            if (remain != null) {
-                val left = (c.duration - c.currentPosition).coerceAtLeast(0)
-                remain.text = "-${Ui.formatDuration(left)}"
-            }
-            if (elapsed != null) elapsed.text = Ui.formatDuration(c.currentPosition)
+        if (!dragging && elapsed != null) {
+            elapsed.text = SheetList.timeLabel(c.currentPosition, c.duration.coerceAtLeast(0L))
         }
         if (play != null && playing != sheetPlayShowingPlaying) {
             sheetPlayShowingPlaying = playing
-            play.setImageDrawable(PlayPauseDrawable(Ui.TEXT, playing))
-            play.contentDescription = if (playing) "一時停止" else "再生"
+            Ui.showPlaying(play, playing, Ui.ON_TEXT)
+            seek?.colors(if (playing) Ui.LIVE else Ui.TEXT)
         }
         // Live sleep-timer countdown update while active.
         if (state.sleepDeadlineMs != null || state.sleepEndOfTrack) {
@@ -162,9 +136,11 @@ class SheetController(
     /** Feeds the expanded player sheet's list for the loaded song. */
     fun render(snap: LibrarySnapshot) {
         val player = playback.activePlayer()
-        val positionMs = player?.currentPosition
-            ?: (snap.resume?.takeIf { it.versionId == state.currentVersionId }?.positionMs ?: 0L)
         val current = state.currentVersionId?.let { snap.version(it) }
+        // Matched by song, not version: right after a version switch the new
+        // version is not saved yet, and it starts from the same place.
+        val positionMs = player?.currentPosition
+            ?: (snap.resume?.takeIf { it.songId == current?.songId }?.positionMs ?: 0L)
         val song = current?.let { snap.song(it.songId) }?.song
             ?: snap.resume?.let { snap.song(it.songId) }?.song
         val swv = song?.let { snap.song(it.id) }
@@ -224,14 +200,6 @@ class SheetController(
         lastLrcIndex = lrcIndex
         val isPlayingNow = player?.isPlaying == true
         sheetPlayShowingPlaying = isPlayingNow
-        val audioManager = activity.getSystemService(android.media.AudioManager::class.java)
-        // The artwork "breathes" with playback as a real transition: the
-        // header (and its artwork, at the new resting scale) is rebuilt when
-        // the play state flips, so the artwork starts at the PREVIOUS
-        // resting scale in the same frame (before any draw) and animates
-        // home — 300ms with a small overshoot (the motion budget is 400ms).
-        val fromScale = artScaleFrom
-        artScaleFrom = null
         sheetList.update(
             SheetState(
                 song = song,
@@ -251,27 +219,13 @@ class SheetController(
                 reorderEnabled = !shuffleOn,
                 repeatMode = player?.repeatMode ?: Player.REPEAT_MODE_OFF,
                 speed = state.playbackSpeed,
-                volumeMax = audioManager?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0,
-                volumeLevel = audioManager?.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0,
-                crossfadeOn = env.prefs().getBoolean("crossfade", false),
                 artworkBitmap = artwork.bitmap(current.id),
                 lrcLines = lrcLines,
                 lrcIndex = lrcIndex,
+                waves = waves,
             ),
         ) {
             // The rows are in place now.
-            if (fromScale != null && Motion.animationsEnabled(activity)) {
-                val art = frame.findViewWithTag<View>("artwork")
-                val targetScale = if (player?.isPlaying == true) 1f else 0.86f
-                if (art != null && fromScale != targetScale) {
-                    art.scaleX = fromScale
-                    art.scaleY = fromScale
-                    art.animate().scaleX(targetScale).scaleY(targetScale)
-                        .setDuration(300)
-                        .setInterpolator(android.view.animation.OvershootInterpolator(0.7f))
-                        .start()
-                }
-            }
             // Keep the sung LRC line in view — but only when the line
             // actually changed, so the sheet's periodic refresh never fights
             // the user's own scrolling through the lyrics.

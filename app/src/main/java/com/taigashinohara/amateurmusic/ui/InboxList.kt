@@ -2,21 +2,20 @@ package com.taigashinohara.amateurmusic.ui
 
 import android.content.Context
 import android.graphics.Color
-import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.Spinner
-import android.widget.TextView
+import androidx.core.view.ViewCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
+import com.taigashinohara.amateurmusic.R
+import com.taigashinohara.amateurmusic.data.Library
 import com.taigashinohara.amateurmusic.data.LibrarySnapshot
 import com.taigashinohara.amateurmusic.data.PendingItem
+import com.taigashinohara.amateurmusic.data.Waveform
 
 /** Everything the inbox is drawn from. */
 data class InboxState(
@@ -24,40 +23,58 @@ data class InboxState(
     /** The pending file currently being previewed, and whether it plays. */
     val auditioningPendingId: String? = null,
     val isAuditionPlaying: Boolean = false,
+    val waves: WaveSource = WaveSource.None,
 )
+
+/** A shelf song a pending file can join, and the label it would get. */
+data class JoinTarget(val songId: String, val title: String, val versionLabel: String)
 
 sealed interface InboxItem {
     val key: String
 
     data object Title : InboxItem { override val key = "title" }
 
-    data class Count(val pending: Int) : InboxItem { override val key = "count" }
-
     data object AllDone : InboxItem { override val key = "all-done" }
 
-    /** [songs] are the 束ね先 choices: (song id, title). */
+    /** [joins] are the songs offered by name: the importer's guess, and the
+     *  one picked from the list. [target] is the chosen one (null = a new
+     *  song). */
     data class Card(
         val item: PendingItem,
-        val songs: List<Pair<String, String>>,
+        val joins: List<JoinTarget>,
+        val canPickOther: Boolean,
+        val target: String?,
         val auditionPlaying: Boolean,
+        val wave: Waveform?,
+        val first: Boolean,
     ) : InboxItem { override val key = "pending:${item.id}" }
 }
 
 object InboxItems {
-    fun build(state: InboxState): List<InboxItem> {
+    fun build(state: InboxState, chosen: Map<String, String?> = emptyMap()): List<InboxItem> {
         val snap = state.snap
         val items = mutableListOf<InboxItem>(InboxItem.Title)
         if (snap.pending.isEmpty()) {
             items += InboxItem.AllDone
             return items
         }
-        items += InboxItem.Count(snap.pending.size)
-        val songs = snap.songs.map { it.song.id to it.song.title }
-        for (item in snap.pending) {
+        snap.pending.forEachIndexed { i, item ->
+            // A choice can outlive its song (deleted meanwhile): then it is
+            // a new song again.
+            val target = chosen[item.id]?.takeIf { snap.song(it) != null }
+            val joins = listOfNotNull(item.suggestedSongId, target).distinct().mapNotNull { id ->
+                snap.song(id)?.let {
+                    JoinTarget(id, it.song.title, Library.nextVersionLabel(it.versions))
+                }
+            }
             items += InboxItem.Card(
                 item = item,
-                songs = songs,
+                joins = joins,
+                canPickOther = snap.songs.any { s -> joins.none { it.songId == s.song.id } },
+                target = target,
                 auditionPlaying = state.isAuditionPlaying && state.auditioningPendingId == item.id,
+                wave = state.waves.get(item.uri),
+                first = i == 0,
             )
         }
         return items
@@ -65,8 +82,8 @@ object InboxItems {
 }
 
 /**
- * The inbox tab ("入れる"): a RecyclerView of pending-file cards, updated by
- * diff — a preview starting or stopping repaints that one card, and a card's
+ * The inbox tab ("入れる"): a RecyclerView of pending files, updated by
+ * diff — a preview starting or stopping repaints that one entry, and its
  * chosen 束ね先 survives every other change.
  */
 class InboxList(
@@ -85,10 +102,23 @@ class InboxList(
      *  a choice the user made. */
     private val chosenTarget = mutableMapOf<String, String?>()
 
+    private var lastState: InboxState? = null
+
     fun update(state: InboxState) {
         Ui.applyTheme(c)
+        lastState = state
         view.setBackgroundColor(Ui.BG)
-        adapter.submitList(InboxItems.build(state))
+        adapter.submitList(InboxItems.build(state, chosenTarget))
+    }
+
+    /** Between renders: the previewed file's waveform follows the sound. */
+    fun syncAudition(pendingId: String, fraction: Float) {
+        view.findViewWithTag<WaveView>("wave-$pendingId")?.fraction = fraction
+    }
+
+    private fun choose(pendingId: String, songId: String?) {
+        chosenTarget[pendingId] = songId
+        lastState?.let { update(it) }
     }
 
     val items: List<InboxItem> get() = adapter.currentList
@@ -101,139 +131,127 @@ class InboxList(
 
         override fun onBindViewHolder(holder: FrameHolder, position: Int) {
             when (val item = getItem(position)) {
-                is InboxItem.Title ->
-                    holder.show(Ui.text(c, "入れる", Ui.TYPE_DISPLAY, Ui.TEXT, bold = true))
-                is InboxItem.Count ->
-                    holder.show(Ui.text(c, "未確定 ${item.pending}件", 15f, Ui.MUTED))
-                is InboxItem.AllDone -> holder.show(
-                    Ui.text(c, "全部棚に入ってます", Ui.TYPE_HEADLINE, Ui.TEXT, bold = true).apply {
-                        setPadding(0, Ui.dp(c, 14), 0, 0)
+                is InboxItem.Title -> holder.show(
+                    Ui.text(c, "入れる", Ui.TYPE_DISPLAY, Ui.TEXT, bold = true).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = Ui.dp(c, 48)
+                        ViewCompat.setAccessibilityHeading(this, true)
                     },
                 )
-                is InboxItem.Card -> holder.show(pendingCard(item), Ui.dp(c, 14))
+                is InboxItem.AllDone -> holder.show(
+                    Ui.text(c, "全部棚に入ってます", Ui.TYPE_HEADLINE, Ui.TEXT, bold = true), Ui.dp(c, 16),
+                )
+                is InboxItem.Card -> holder.show(pendingCard(item), Ui.dp(c, if (item.first) 16 else 32))
             }
         }
     }
 
+    /** One file: hear it, say where it belongs, send it. Straight on the
+     *  background; a line separates it from the file above. */
     private fun pendingCard(card: InboxItem.Card): View {
         val item = card.item
-        val isAuditionPlaying = card.auditionPlaying
-        val root = Ui.column(c).apply {
-            background = Ui.card(c, Ui.RADIUS_CARD, Ui.SURFACE)
-            setPadding(Ui.dp(c, 18), Ui.dp(c, 16), Ui.dp(c, 18), Ui.dp(c, 16))
+        if (card.wave == null) lastState?.waves?.request(item.uri)
+        val root = Ui.column(c).apply { clipChildren = false }
+        if (!card.first) {
+            root.addView(Ui.hairline(c).apply {
+                (layoutParams as LinearLayout.LayoutParams).bottomMargin = Ui.dp(c, 32)
+            })
         }
-        val head = LinearLayout(c).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        head.addView(Ui.artwork(c, item.fileName, 44, Ui.RADIUS_TILE))
-        val headTexts = Ui.column(c).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(Ui.dp(c, 12), 0, Ui.dp(c, 8), 0)
-        }
-        val displayTitle = item.title.ifBlank { item.fileName }
-        headTexts.addView(Ui.text(c, displayTitle, 16f, Ui.TEXT, bold = true).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        val subParts = mutableListOf(
-            Ui.formatDate(item.dateMs),
-            Ui.formatDuration(item.durationMs),
-        )
-        if (item.title.isNotBlank()) subParts.add(item.fileName)
-        if (item.service.isNotBlank()) subParts.add(item.service)
-        headTexts.addView(Ui.text(
-            c,
-            subParts.filter { it.isNotEmpty() }.joinToString(" ・ "),
-            12f, Ui.MUTED,
-        ).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        head.addView(headTexts)
-        // Tap-to-preview play/pause button so users can listen before deciding.
-        head.addView(ImageView(c).apply {
-            val fill = if (isAuditionPlaying) Ui.ACCENT else if (Ui.isDark()) 0xFF2C2C2E.toInt() else 0xFFE5E5EA.toInt()
-            val iconColor = if (isAuditionPlaying) Color.WHITE else Ui.TEXT
-            background = Ui.card(c, Ui.RADIUS_PILL, fill)
-            setImageDrawable(PlayPauseDrawable(iconColor, isAuditionPlaying))
-            contentDescription = if (isAuditionPlaying) "試聴を一時停止" else "試聴"
+        val head = Ui.row(c).apply { clipChildren = false }
+        head.addView(Ui.playButton(c, card.auditionPlaying, 48) { cb.onAuditionPending(item) }.apply {
+            contentDescription = if (card.auditionPlaying) "試聴を一時停止" else "試聴"
             tag = "audition-${item.id}"
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 44), Ui.dp(c, 44))
-            setPadding(Ui.dp(c, 12), Ui.dp(c, 12), Ui.dp(c, 12), Ui.dp(c, 12))
-            Motion.pressable(this, Ui.RADIUS_PILL, onAccent = isAuditionPlaying)
-            setOnClickListener { cb.onAuditionPending(item) }
+        })
+        val texts = Ui.column(c).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(Ui.dp(c, 12), 0, Ui.dp(c, 4), 0)
+        }
+        val fileTitle = item.fileName.substringBeforeLast('.', item.fileName)
+        texts.addView(Ui.line(c, item.title.ifBlank { fileTitle }, Ui.TYPE_BODY, Ui.TEXT, bold = true))
+        texts.addView(Ui.line(
+            c,
+            listOf(
+                Ui.shortDate(item.dateMs), Ui.formatDuration(item.durationMs),
+                if (item.title.isNotBlank()) fileTitle else "", item.service,
+            ).filter { it.isNotBlank() }.joinToString(" ・ "),
+            Ui.TYPE_CAPTION, Ui.MUTED,
+        ))
+        head.addView(texts)
+        head.addView(Ui.iconButton(c, R.drawable.ic_more, "その他の操作", Ui.MUTED) {
+            cb.onPendingMenu(item)
+        }.apply {
+            tag = "pendingmenu-${item.id}"
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = -Ui.dp(c, 12)
         })
         root.addView(head)
-        root.addView(Ui.text(c, "束ね先", 13f, Ui.MUTED, bold = true).apply {
-            setPadding(0, Ui.dp(c, 12), 0, Ui.dp(c, 4))
-        })
-        val labels = listOf("新しい曲として棚へ") + card.songs.map { it.second }
-        // The platform Spinner keeps its chrome (a documented exception in
-        // UI_CATALOG), but its text joins the app's world — same size,
-        // color and padding rhythm as the rest of the card.
-        val spinnerAdapter = object : ArrayAdapter<String>(
-            c, android.R.layout.simple_spinner_item, labels,
-        ) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val v = super.getView(position, convertView, parent) as TextView
-                v.setTextColor(Ui.TEXT)
-                v.textSize = Ui.TYPE_SUB
-                v.setPadding(Ui.dp(c, 4), Ui.dp(c, 10), Ui.dp(c, 4), Ui.dp(c, 10))
-                return v
-            }
-
-            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val v = super.getDropDownView(position, convertView, parent) as TextView
-                v.setTextColor(Ui.TEXT)
-                v.textSize = Ui.TYPE_SUB
-                v.setPadding(Ui.dp(c, 12), Ui.dp(c, 12), Ui.dp(c, 12), Ui.dp(c, 12))
-                return v
-            }
+        root.addView(
+            WaveView(c).apply {
+                tag = "wave-${item.id}"
+                wave = card.wave
+                colors(if (card.auditionPlaying) Ui.LIVE else Ui.TEXT)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 64)).apply {
+                topMargin = Ui.dp(c, 16)
+                bottomMargin = Ui.dp(c, 8)
+            },
+        )
+        root.addView(choice("新しい曲にする", "", selected = card.target == null) { choose(item.id, null) })
+        for (join in card.joins) {
+            root.addView(choice(
+                "${join.title}に足す", "${join.versionLabel}になる", selected = card.target == join.songId,
+            ) { choose(item.id, join.songId) })
         }
-        spinnerAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        val spinner = Spinner(c).apply {
-            adapter = spinnerAdapter
-            minimumHeight = Ui.dp(c, 48) // touch target
+        if (card.canPickOther) {
+            root.addView(choice(
+                if (card.joins.isEmpty()) "棚の曲に足す" else "ほかの曲を選ぶ", "", selected = null,
+            ) { cb.onPickSong { choose(item.id, it) } })
         }
-        // Restore the remembered choice BEFORE the listener goes on, so the
-        // restore itself is not recorded as a user pick.
-        val remembered = chosenTarget[item.id]
-        val rememberedIndex = card.songs.indexOfFirst { it.first == remembered }
-        if (rememberedIndex >= 0) spinner.setSelection(rememberedIndex + 1, false)
-        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, position: Int, id: Long) {
-                chosenTarget[item.id] = card.songs.getOrNull(position - 1)?.first
-            }
-
-            override fun onNothingSelected(p: AdapterView<*>?) {}
-        }
-        root.addView(spinner)
-        // Stacked, not side by side: the long secondary label pushed its
-        // pill past the card's edge when the two shared a row.
-        val actions = Ui.column(c).apply {
-            setPadding(0, Ui.dp(c, 12), 0, 0)
-        }
-        actions.addView(Ui.secondaryButton(c, "歌詞・プロンプトを貼る") { cb.onPastePending(item) })
-        actions.addView(Ui.primaryButton(c, "棚へ送る") {
-            val idx = spinner.selectedItemPosition
-            val target = if (idx <= 0) null else card.songs.getOrNull(idx - 1)?.first
+        fun wide(topDp: Int) = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 52),
+        ).apply { topMargin = Ui.dp(c, topDp) }
+        root.addView(Ui.primaryButton(c, "棚へ送る") {
             chosenTarget.remove(item.id)
-            cb.onResolvePending(item, target)
-        }, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = Ui.dp(c, 10) })
-        root.addView(actions)
-        // The inbox's exit door: discard this file for good. A quiet text
-        // action under the card's real actions, with the terms in the
-        // host's confirmation dialog.
-        root.addView(Ui.text(c, "破棄する", Ui.TYPE_CAPTION, Ui.ACCENT_TEXT).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = Ui.dp(c, 48) // touch target
-            setPadding(0, Ui.dp(c, 4), 0, 0)
-            Motion.pressable(this, Ui.RADIUS_TILE)
-            setOnClickListener { cb.onDiscardPending(item) }
-        })
+            cb.onResolvePending(item, card.target)
+        }, wide(24))
+        root.addView(Ui.textButton(c, "歌詞・プロンプトを貼る") { cb.onPastePending(item) }, wide(4))
         return root
+    }
+
+    /** One destination. [selected] null = not a destination itself but the
+     *  way to more of them. */
+    private fun choice(label: String, note: String, selected: Boolean?, onClick: () -> Unit): View {
+        val row = Ui.row(c).apply {
+            minimumHeight = Ui.dp(c, 56)
+            isSelected = selected == true
+            if (selected != null) {
+                ViewCompat.setStateDescription(this, if (selected) "選択中" else "未選択")
+            }
+            Motion.pressable(this, Ui.RADIUS_TILE)
+            setOnClickListener { v ->
+                Motion.haptic(v, Motion.Haptic.TICK)
+                onClick()
+            }
+        }
+        row.addView(ImageView(c).apply {
+            when (selected) {
+                true -> {
+                    background = Ui.card(c, Ui.RADIUS_PILL, Ui.TEXT)
+                    setImageDrawable(Ui.icon(c, R.drawable.ic_check, Ui.ON_TEXT))
+                    setPadding(Ui.dp(c, 4), Ui.dp(c, 4), Ui.dp(c, 4), Ui.dp(c, 4))
+                }
+                false -> background = Ui.card(c, Ui.RADIUS_PILL, Color.TRANSPARENT).apply {
+                    setStroke(Ui.dp(c, 2), Ui.WAVE)
+                }
+                null -> setImageDrawable(Ui.icon(c, R.drawable.ic_chevron_right, Ui.MUTED))
+            }
+        }, LinearLayout.LayoutParams(Ui.dp(c, 24), Ui.dp(c, 24)))
+        row.addView(Ui.line(c, label, Ui.TYPE_BODY, Ui.TEXT, bold = selected == true).apply {
+            setPadding(Ui.dp(c, 12), 0, Ui.dp(c, 8), 0)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        if (note.isNotEmpty()) row.addView(Ui.text(c, note, Ui.TYPE_CAPTION, Ui.MUTED))
+        val box = Ui.column(c)
+        box.addView(row)
+        box.addView(Ui.hairline(c))
+        return box
     }
 }

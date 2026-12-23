@@ -500,7 +500,7 @@ class PlaybackController(
         }
         // Playlist = the list the user is looking at: ShelfQuery's visible
         // list (filter, search and sort applied), one chosen version per
-        // song, so playing from ★だけ never advances into unstarred songs.
+        // song, so playing from 残す曲 never advances into unstarred songs.
         // Items and the start index are built in a single pass so they can
         // never drift apart.
         val visible = ShelfQuery.visible(snap, state.filter, state.searchQuery, state.sort)
@@ -687,11 +687,6 @@ class PlaybackController(
         env.prefs().edit().putFloat("speed", next).apply()
         activePlayer()?.setPlaybackSpeed(next)
         env.screen.render()
-    }
-
-    fun setVolume(level: Int) {
-        activity.getSystemService(android.media.AudioManager::class.java)
-            ?.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, level, 0)
     }
 
     fun selectVersion(versionId: String) {

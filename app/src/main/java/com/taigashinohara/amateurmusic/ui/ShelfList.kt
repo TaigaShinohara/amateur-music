@@ -2,7 +2,6 @@ package com.taigashinohara.amateurmusic.ui
 
 import android.content.Context
 import android.text.Editable
-import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
@@ -14,11 +13,15 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
+import com.taigashinohara.amateurmusic.R
 import com.taigashinohara.amateurmusic.data.LibrarySnapshot
 import com.taigashinohara.amateurmusic.data.SongWithVersions
+import com.taigashinohara.amateurmusic.data.Waveform
+import com.taigashinohara.amateurmusic.playback.versionToPlay
 
 /** What the shelf's own controls ask of the host (song and permission
  *  actions go through [ScreenCallbacks]). */
@@ -39,6 +42,9 @@ data class ShelfState(
     val searchOpen: Boolean,
     val searchQuery: String,
     val sort: ShelfSort,
+    /** The song sounding right now (not merely loaded), if any. */
+    val playingSongId: String? = null,
+    val waves: WaveSource = WaveSource.None,
 )
 
 /** One row of the shelf list. [key] is its identity for DiffUtil; the data
@@ -46,7 +52,7 @@ data class ShelfState(
 sealed interface ShelfItem {
     val key: String
 
-    /** Settings gear row + the large title. */
+    /** The large title with search and settings beside it. */
     data object Header : ShelfItem { override val key = "header" }
 
     /** First-run permission card. */
@@ -55,24 +61,24 @@ sealed interface ShelfItem {
     /** The small re-allow row kept after 「あとで」 / a denial. */
     data object PermissionRetry : ShelfItem { override val key = "permission-retry" }
 
+    /** 続きから: where the last session stopped. */
     data class Resume(
         val songId: String,
         val label: String,
         val title: String,
-        val meta: String,
+        val uri: String,
+        val wave: Waveform?,
+        val fraction: Float,
     ) : ShelfItem { override val key = "resume" }
 
     data class Chips(val filter: ShelfFilter) : ShelfItem { override val key = "chips" }
 
     data class SearchBar(val query: String) : ShelfItem { override val key = "search" }
 
-    data class SortRow(
-        val searchOpen: Boolean,
-        val countLabel: String,
-        val sortLabel: String,
-    ) : ShelfItem { override val key = "sort" }
-
-    data class SectionTitle(val text: String) : ShelfItem { override val key = "section" }
+    /** The list's heading, which is also the order picker. */
+    data class SortRow(val sortLabel: String, val hits: String?) : ShelfItem {
+        override val key = "sort"
+    }
 
     data class Message(val text: String) : ShelfItem { override val key = "message" }
 
@@ -82,9 +88,9 @@ sealed interface ShelfItem {
         val title: String,
         val sub: String,
         val snippet: String?,
-        val versionCount: Int,
-        /** A hairline follows every row but the last. */
-        val divider: Boolean,
+        val playing: Boolean,
+        val uri: String,
+        val wave: Waveform?,
     ) : ShelfItem { override val key = "song:$songId" }
 }
 
@@ -97,24 +103,25 @@ object ShelfItems {
         if (!state.permissionAsked) items += ShelfItem.PermissionAsk
         if (state.permissionAsked && !state.hasPermission) items += ShelfItem.PermissionRetry
 
-        // 続き (resume) — while the resume song is the one loaded in the
-        // player (the mini player shows it) the card would say the same
-        // thing twice, so the host hides it and the song stays in the list.
+        // The host hides the card once something has been played: from then on
+        // the mini player says the same thing, and the song stays in the list.
         val resume = if (state.hideResumeCard) null else snap.resume
         val resumeSong = resume?.let { snap.song(it.songId) }
+        val resumeVersion = resumeSong?.let { snap.versionToPlay(it.song.id) }
         if (resume != null && resumeSong != null) {
-            val v = resumeSong.versions.firstOrNull { it.id == resume.versionId }
-                ?: resumeSong.versions.firstOrNull()
-            val meta = listOf(
-                Ui.formatDate(resumeSong.song.createdAtMs),
-                v?.let { Ui.formatDuration(it.durationMs) } ?: "",
-                Ui.firstLyricLine(resumeSong.song),
-            ).filter { it.isNotEmpty() }.joinToString(" ・ ")
+            val total = resumeVersion?.durationMs ?: 0L
+            val left = (total - resume.positionMs).coerceAtLeast(0L)
             items += ShelfItem.Resume(
                 songId = resumeSong.song.id,
-                label = if (resume.positionMs > 0) "続きから" else "続き",
+                label = if (resume.positionMs > 0 && left > 0) {
+                    "続きから ・ 残り ${Ui.formatDuration(left)}"
+                } else {
+                    "続きから"
+                },
                 title = resumeSong.song.title,
-                meta = meta,
+                uri = resumeVersion?.uri.orEmpty(),
+                wave = resumeVersion?.let { state.waves.get(it.uri) },
+                fraction = if (total > 0) resume.positionMs.toFloat() / total else 0f,
             )
         }
 
@@ -125,11 +132,9 @@ object ShelfItems {
         // sort); the play queue is built from the same list.
         val visible = ShelfQuery.visible(snap, state.filter, state.searchQuery, state.sort)
         val searching = state.searchQuery.isNotBlank()
-        items += ShelfItem.SortRow(
-            searchOpen = state.searchOpen,
-            countLabel = if (searching) "${visible.size}件ヒット" else "${visible.size}曲",
-            sortLabel = state.sort.label,
-        )
+        if (visible.isNotEmpty() || searching) {
+            items += ShelfItem.SortRow(state.sort.label, if (searching) "${visible.size}件" else null)
+        }
 
         // Under RECENT the resume song already headlines the screen in the
         // 続き card (and in the mini player while it plays), so it is not
@@ -148,22 +153,19 @@ object ShelfItems {
                 items += ShelfItem.Message("ここにはまだ何もありません")
             }
         } else {
-            if (state.filter == ShelfFilter.RECENT && !searching) {
-                items += ShelfItem.SectionTitle(state.sort.label)
-            }
-            listed.forEachIndexed { i, swv ->
-                items += songItem(swv, state.searchQuery, divider = i < listed.lastIndex)
-            }
+            for (swv in listed) items += songItem(state, swv)
         }
         return items
     }
 
-    private fun songItem(swv: SongWithVersions, query: String, divider: Boolean): ShelfItem.Song {
+    private fun songItem(state: ShelfState, swv: SongWithVersions): ShelfItem.Song {
+        val version = state.snap.versionToPlay(swv.song.id)
         val sub = listOf(
-            Ui.formatDate(swv.song.createdAtMs),
-            swv.versions.firstOrNull()?.let { Ui.formatDuration(it.durationMs) } ?: "",
-            Ui.firstLyricLine(swv.song),
+            Ui.shortDate(swv.song.createdAtMs),
+            version?.let { Ui.formatDuration(it.durationMs) } ?: "",
+            if (swv.versions.size > 1) "${swv.versions.size}バージョン" else "",
         ).filter { it.isNotEmpty() }.joinToString(" ・ ")
+        val query = state.searchQuery
         val snippet = if (query.isNotBlank()) ShelfQuery.matchSnippet(swv.song, query) else null
         return ShelfItem.Song(
             songId = swv.song.id,
@@ -171,8 +173,9 @@ object ShelfItems {
             title = swv.song.title,
             sub = sub,
             snippet = snippet?.takeIf { it.isNotBlank() },
-            versionCount = swv.versions.size,
-            divider = divider,
+            playing = state.playingSongId == swv.song.id,
+            uri = version?.uri.orEmpty(),
+            wave = version?.let { state.waves.get(it.uri) },
         )
     }
 }
@@ -196,7 +199,9 @@ class ShelfList(
         adapter = this@ShelfList.adapter
     }
 
-    /** The large title's current size (30sp → 22sp over the first 90dp of
+    private var waves: WaveSource = WaveSource.None
+
+    /** The large title's current size (30sp → 22sp over the first 48dp of
      *  scrolling, in half-sp steps). A holder bound later starts from it. */
     private var titleSp = Ui.TYPE_DISPLAY
 
@@ -215,6 +220,7 @@ class ShelfList(
     fun update(state: ShelfState, focusSearch: Boolean = false) {
         Ui.applyTheme(c)
         view.setBackgroundColor(Ui.BG)
+        waves = state.waves
         if (focusSearch) focusSearchOnBind = true
         adapter.submitList(ShelfItems.build(state))
     }
@@ -241,7 +247,7 @@ class ShelfList(
         } else {
             Int.MAX_VALUE // the header is scrolled out: fully collapsed
         }
-        val f = (scrollY.toFloat() / Ui.dp(c, 90)).coerceIn(0f, 1f)
+        val f = (scrollY.toFloat() / Ui.dp(c, 48)).coerceIn(0f, 1f)
         val quantized = kotlin.math.round((Ui.TYPE_DISPLAY - 8f * f) * 2f) / 2f
         if (quantized != titleSp) {
             titleSp = quantized
@@ -256,7 +262,7 @@ class ShelfList(
     private inner class SearchHolder(
         root: LinearLayout,
         val field: EditText,
-        val clear: TextView,
+        val clear: View,
     ) : RecyclerView.ViewHolder(root) {
         /** True while the host's text is being written into the field, so
          *  that echo is not reported back as typing. */
@@ -286,27 +292,25 @@ class ShelfList(
 
     private inner class SongHolder(
         val root: LinearLayout,
-        val artwork: TextView,
-        val star: TextView,
+        val tile: WaveTile,
         val title: TextView,
+        val star: View,
         val sub: TextView,
         val snippet: TextView,
-        val badge: TextView,
-        val divider: View,
     ) : RecyclerView.ViewHolder(root) {
         var songId: String = ""
 
         fun bind(item: ShelfItem.Song) {
             songId = item.songId
-            artwork.background = Ui.artworkBackground(c, item.songId)
-            star.visibility = if (item.starred) View.VISIBLE else View.GONE
+            tile.bind(item.songId, item.wave)
+            if (item.wave == null && item.uri.isNotEmpty()) waves.request(item.uri)
             title.text = item.title
+            title.setTextColor(if (item.playing) Ui.LIVE else Ui.TEXT)
+            ViewCompat.setStateDescription(root, if (item.playing) "再生中" else null)
+            star.visibility = if (item.starred) View.VISIBLE else View.GONE
             sub.text = item.sub
             snippet.visibility = if (item.snippet != null) View.VISIBLE else View.GONE
             snippet.text = item.snippet ?: ""
-            badge.visibility = if (item.versionCount > 0) View.VISIBLE else View.GONE
-            badge.text = "v×${item.versionCount}"
-            divider.visibility = if (item.divider) View.VISIBLE else View.GONE
         }
     }
 
@@ -347,24 +351,21 @@ class ShelfList(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
-        // The gear gets its own right-aligned row ABOVE the title (the iOS
-        // nav-row + large-title pattern): side by side, the gear's 48dp
-        // target stole enough width that even 30sp wrapped.
-        val gearRow = LinearLayout(c).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
+        val bar = Ui.row(c)
+        val title = Ui.line(c, "棚", Ui.TYPE_DISPLAY, Ui.TEXT, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            ViewCompat.setAccessibilityHeading(this, true)
         }
-        gearRow.addView(Ui.text(c, "⚙", 24f, Ui.MUTED).apply {
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48))
-            Motion.pressable(this, -1)
-            setOnClickListener { cb.onPermissionSettings() }
-        })
-        col.addView(gearRow)
-        // 30sp at full content width: one line is guaranteed, and the
-        // collapse is designed around that single line.
-        val title = Ui.text(c, "アマチュアミュージック", Ui.TYPE_DISPLAY, Ui.TEXT, bold = true)
-        col.addView(title)
+        bar.addView(title)
+        bar.addView(Ui.iconButton(c, R.drawable.ic_search, "検索") { actions.onSearchToggle() })
+        // Pulled right so the icon, not its touch area, meets the margin.
+        bar.addView(
+            Ui.iconButton(c, R.drawable.ic_settings, "設定") { cb.onPermissionSettings() },
+            LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48)).apply { marginEnd = -Ui.dp(c, 12) },
+        )
+        bar.clipChildren = false
+        col.clipChildren = false
+        col.addView(bar)
         return HeaderHolder(col, title)
     }
 
@@ -373,14 +374,13 @@ class ShelfList(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = Ui.card(c, Ui.RADIUS_TILE, Ui.SURFACE)
-            setPadding(Ui.dp(c, 12), Ui.dp(c, 2), Ui.dp(c, 4), Ui.dp(c, 2))
+            setPadding(Ui.dp(c, 12), 0, 0, 0)
             layoutParams = RecyclerView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = Ui.dp(c, 4) }
+            ).apply { topMargin = Ui.dp(c, 8) }
         }
         bar.addView(ImageView(c).apply {
-            setImageDrawable(SearchDrawable(Ui.MUTED))
-            contentDescription = "検索"
+            setImageDrawable(Ui.icon(c, R.drawable.ic_search, Ui.MUTED))
             layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 20), Ui.dp(c, 20)).apply {
                 marginEnd = Ui.dp(c, 8)
             }
@@ -397,17 +397,10 @@ class ShelfList(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         bar.addView(field)
-        val clear = Ui.text(c, "×", 18f, Ui.MUTED, bold = true).apply {
-            gravity = Gravity.CENTER
-            contentDescription = "検索をクリア"
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 40), Ui.dp(c, 40))
-            Motion.pressable(this, -1)
-            visibility = View.GONE
-            setOnClickListener {
-                field.setText("")
-                field.requestFocus()
-            }
-        }
+        val clear = Ui.iconButton(c, R.drawable.ic_close, "検索をクリア", Ui.MUTED, iconDp = 20) {
+            field.setText("")
+            field.requestFocus()
+        }.apply { visibility = View.GONE }
         bar.addView(clear)
         val holder = SearchHolder(bar, field, clear)
         field.addTextChangedListener(object : TextWatcher {
@@ -420,75 +413,53 @@ class ShelfList(
         return holder
     }
 
-    /** Apple Music track row: rounded artwork + bold title + gray sub line +
-     *  menu trigger. Created once per holder, then only re-bound. */
+    /** Song tile + title (with its star) + one quiet line + menu. Created
+     *  once per holder, then only re-bound. */
     private fun createSong(): SongHolder {
         createdSongRows++
-        val root = LinearLayout(c).apply {
-            orientation = LinearLayout.VERTICAL
+        val row = Ui.row(c).apply {
+            minimumHeight = Ui.dp(c, 72)
+            setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 8))
             layoutParams = RecyclerView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             )
+            clipChildren = false
+            Motion.pressable(this, Ui.RADIUS_TILE)
         }
-        val row = LinearLayout(c).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(Ui.dp(c, 2), Ui.dp(c, 10), Ui.dp(c, 2), Ui.dp(c, 10))
-            // Press feedback: the platform ripple, like a Music list row.
-            val ta = TypedValue()
-            if (c.theme.resolveAttribute(android.R.attr.selectableItemBackground, ta, true)) {
-                setBackgroundResource(ta.resourceId)
-            }
-        }
-        root.addView(row)
-        val artwork = Ui.artwork(c, "", 52, Ui.RADIUS_TILE)
-        row.addView(artwork)
+        val tile = WaveTile(c)
+        row.addView(tile, LinearLayout.LayoutParams(Ui.dp(c, 52), Ui.dp(c, 52)))
         val texts = Ui.column(c).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(Ui.dp(c, 12), 0, Ui.dp(c, 6), 0)
+            setPadding(Ui.dp(c, 12), 0, Ui.dp(c, 4), 0)
         }
-        val titleRow = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
-        val star = Ui.text(c, "★ ", 16f, Ui.ACCENT, bold = true)
-        titleRow.addView(star)
-        val title = Ui.text(c, "", 16f, Ui.TEXT, bold = true).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        // The row wraps its content, so the weighted title only ever shrinks:
+        // the star sits right after a short title and stays visible next to a
+        // long one.
+        val titleRow = Ui.row(c)
+        val title = Ui.line(c, "", Ui.TYPE_BODY, Ui.TEXT, bold = true)
+        titleRow.addView(title, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+        ))
+        val star = ImageView(c).apply {
+            setImageDrawable(Ui.icon(c, R.drawable.ic_star_filled))
+            contentDescription = "残す曲"
         }
-        titleRow.addView(title)
-        texts.addView(titleRow)
-        val sub = Ui.text(c, "", 13f, Ui.MUTED).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
+        titleRow.addView(star, LinearLayout.LayoutParams(Ui.dp(c, 16), Ui.dp(c, 16)).apply {
+            marginStart = Ui.dp(c, 6)
+        })
+        texts.addView(titleRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+        val sub = Ui.line(c, "", Ui.TYPE_CAPTION, Ui.MUTED)
         texts.addView(sub)
-        val snippet = Ui.text(c, "", Ui.TYPE_MICRO, Ui.ACCENT_TEXT).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
+        val snippet = Ui.line(c, "", Ui.TYPE_CAPTION, Ui.TEXT)
         texts.addView(snippet)
         row.addView(texts)
-        val badge = Ui.text(c, "", Ui.TYPE_MICRO, Ui.ACCENT_TEXT, bold = true).apply {
-            background = Ui.card(c, Ui.RADIUS_PILL, Ui.ACCENT_BG)
-            setPadding(Ui.dp(c, 7), Ui.dp(c, 3), Ui.dp(c, 7), Ui.dp(c, 3))
-        }
-        row.addView(badge)
-        val menu = Ui.text(c, "…", 18f, Ui.MUTED, bold = true).apply {
-            gravity = Gravity.CENTER
-            contentDescription = "曲メニュー"
-            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 40), Ui.dp(c, 48))
-            Motion.pressable(this, -1)
-        }
-        row.addView(menu)
-        val hairlinePx = (c.resources.displayMetrics.density * 0.5f).toInt().coerceAtLeast(1)
-        val divider = View(c).apply {
-            setBackgroundColor(Ui.HAIRLINE)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, hairlinePx,
-            ).apply { marginStart = Ui.dp(c, 64) } // 52 artwork + 12 gap
-        }
-        root.addView(divider)
-        val holder = SongHolder(root, artwork, star, title, sub, snippet, badge, divider)
+        val menu = Ui.iconButton(c, R.drawable.ic_more, "曲メニュー", Ui.MUTED) {}
+        row.addView(menu, LinearLayout.LayoutParams(Ui.dp(c, 48), Ui.dp(c, 48)).apply {
+            marginEnd = -Ui.dp(c, 12)
+        })
+        val holder = SongHolder(row, tile, title, star, sub, snippet)
         row.setOnClickListener { cb.onPlaySong(holder.songId) }
         row.setOnLongClickListener { v ->
             Motion.haptic(v, Motion.Haptic.LONG_PRESS)
@@ -505,15 +476,12 @@ class ShelfList(
         when (item) {
             is ShelfItem.PermissionAsk -> holder.show(permissionCard(), Ui.dp(c, 18))
             is ShelfItem.PermissionRetry -> holder.show(permissionRetryRow(), Ui.dp(c, 18))
-            is ShelfItem.Resume -> holder.show(resumeCard(item), Ui.dp(c, 20))
+            is ShelfItem.Resume -> holder.show(resumeCard(item), Ui.dp(c, 16))
             is ShelfItem.Chips -> holder.show(chipRow(item.filter))
             is ShelfItem.SortRow -> holder.show(sortRow(item))
-            is ShelfItem.SectionTitle -> holder.show(
-                Ui.text(c, item.text, Ui.TYPE_TITLE, Ui.TEXT, bold = true).apply {
-                    setPadding(0, Ui.dp(c, 16), 0, Ui.dp(c, 2))
-                },
+            is ShelfItem.Message -> holder.show(
+                Ui.text(c, item.text, Ui.TYPE_LABEL, Ui.MUTED), Ui.dp(c, 8),
             )
-            is ShelfItem.Message -> holder.show(Ui.text(c, item.text, 14f, Ui.MUTED))
             else -> Unit
         }
     }
@@ -523,7 +491,7 @@ class ShelfList(
             background = Ui.card(c, Ui.RADIUS_CARD, Ui.SURFACE)
             setPadding(Ui.dp(c, 18), Ui.dp(c, 16), Ui.dp(c, 18), Ui.dp(c, 16))
         }
-        card.addView(Ui.text(c, "ダウンロードした曲を、自動で棚に入れます（許可は1回だけ）", 16f, Ui.TEXT, bold = true))
+        card.addView(Ui.text(c, "ダウンロードした曲を、自動で棚に入れます（許可は1回だけ）", Ui.TYPE_BODY, Ui.TEXT, bold = true))
         val row = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, Ui.dp(c, 12), 0, 0)
@@ -548,49 +516,54 @@ class ShelfList(
             background = Ui.card(c, Ui.RADIUS_CARD, Ui.SURFACE)
             setPadding(Ui.dp(c, 18), Ui.dp(c, 12), Ui.dp(c, 18), Ui.dp(c, 12))
         }
-        row.addView(Ui.text(c, "取り込みは止まっています", 15f, Ui.TEXT, bold = true).apply {
+        row.addView(Ui.text(c, "取り込みは止まっています", Ui.TYPE_SUB, Ui.TEXT, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         row.addView(Ui.primaryButton(c, "許可する") { cb.onPermissionAllow() })
         return row
     }
 
-    /** 続き — big grouped card; the whole card is the tap target and answers
-     *  the press like a play button. */
+    /** 続きから: the shelf's one lead. The play button plays; the rest of the
+     *  card opens the player sheet. */
     private fun resumeCard(item: ShelfItem.Resume): View {
-        val card = LinearLayout(c).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        if (item.wave == null && item.uri.isNotEmpty()) waves.request(item.uri)
+        val card = Ui.column(c).apply {
             background = Ui.card(c, Ui.RADIUS_CARD, Ui.SURFACE)
             setPadding(Ui.dp(c, 16), Ui.dp(c, 16), Ui.dp(c, 16), Ui.dp(c, 16))
+            tag = "resumecard"
             Motion.pressable(this, Ui.RADIUS_CARD)
-            setOnClickListener { cb.onPlaySong(item.songId) }
+            setOnClickListener { cb.onOpenNow() }
         }
-        card.addView(Ui.artwork(c, item.songId, 64, Ui.RADIUS_TILE))
+        val top = Ui.row(c)
         val texts = Ui.column(c).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(Ui.dp(c, 14), 0, Ui.dp(c, 10), 0)
+            setPadding(0, 0, Ui.dp(c, 12), 0)
         }
-        texts.addView(Ui.text(c, item.label, 13f, Ui.ACCENT_TEXT, bold = true))
-        texts.addView(Ui.text(c, item.title, Ui.TYPE_HEADLINE, Ui.TEXT, bold = true).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+        texts.addView(Ui.line(c, item.label, Ui.TYPE_CAPTION, Ui.MUTED))
+        texts.addView(Ui.line(c, item.title, Ui.TYPE_HEADLINE, Ui.TEXT, bold = true))
+        top.addView(texts)
+        top.addView(Ui.playButton(c, playing = false, sizeDp = 48) { cb.onPlaySong(item.songId) }.apply {
+            contentDescription = "続きから再生"
+            tag = "resumeplay"
         })
-        texts.addView(Ui.text(c, item.meta, 13f, Ui.MUTED).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        card.addView(texts)
+        card.addView(top)
+        card.addView(
+            WaveView(c).apply {
+                wave = item.wave
+                fraction = item.fraction
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 48)).apply {
+                topMargin = Ui.dp(c, 12)
+            },
+        )
         return card
     }
 
-    /** Filters: exactly three (the chip set is fixed by the concept). The
-     *  search toggle lives in the sort row — four chips do not fit one line
-     *  at phone width. */
+    /** Filters: exactly three (the chip set is fixed by the concept). */
     private fun chipRow(filter: ShelfFilter): View {
         val chips = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, Ui.dp(c, 20), 0, Ui.dp(c, 10))
+            setPadding(0, Ui.dp(c, 16), 0, Ui.dp(c, 8))
         }
         val gap = Ui.dp(c, 8)
         fun params(withEndGap: Boolean) = LinearLayout.LayoutParams(
@@ -601,7 +574,7 @@ class ShelfList(
             params(true),
         )
         chips.addView(
-            Ui.chip(c, "★だけ", filter == ShelfFilter.STARRED) { actions.onFilter(ShelfFilter.STARRED) },
+            Ui.chip(c, "残す曲", filter == ShelfFilter.STARRED) { actions.onFilter(ShelfFilter.STARRED) },
             params(true),
         )
         chips.addView(
@@ -614,35 +587,26 @@ class ShelfList(
         }
     }
 
-    /** One quiet line under the chips: search at the left end, the item
-     *  count in the middle, and the current order at the right. */
+    /** 「新しい順 ⌄」: the heading says the order, tapping it changes it. */
     private fun sortRow(item: ShelfItem.SortRow): View {
-        val row = LinearLayout(c).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        row.addView(Ui.text(
-            c, "検索", Ui.TYPE_CAPTION,
-            if (item.searchOpen) Ui.ACCENT_TEXT else Ui.MUTED, bold = item.searchOpen,
-        ).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = Ui.dp(c, 40)
-            setPadding(0, Ui.dp(c, 6), Ui.dp(c, 8), Ui.dp(c, 6))
-            Motion.pressable(this, Ui.RADIUS_TILE)
-            setOnClickListener { actions.onSearchToggle() }
-        })
-        row.addView(Ui.text(c, item.countLabel, Ui.TYPE_CAPTION, Ui.MUTED).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(Ui.dp(c, 8), 0, Ui.dp(c, 8), 0)
-        })
-        row.addView(View(c).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
-        row.addView(Ui.text(c, "並び替え：${item.sortLabel} ▾", Ui.TYPE_CAPTION, Ui.MUTED).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = Ui.dp(c, 40)
-            setPadding(Ui.dp(c, 8), Ui.dp(c, 6), 0, Ui.dp(c, 6))
+        val row = Ui.row(c)
+        val picker = Ui.row(c).apply {
+            minimumHeight = Ui.dp(c, 48)
+            contentDescription = "並び替え：${item.sortLabel}"
             Motion.pressable(this, Ui.RADIUS_TILE)
             setOnClickListener { actions.onSortTap() }
-        })
+        }
+        picker.addView(Ui.text(c, item.sortLabel, Ui.TYPE_HEADLINE, Ui.TEXT, bold = true))
+        picker.addView(ImageView(c).apply {
+            setImageDrawable(Ui.icon(c, R.drawable.ic_chevron_down))
+        }, LinearLayout.LayoutParams(Ui.dp(c, 20), Ui.dp(c, 20)).apply { marginStart = Ui.dp(c, 4) })
+        row.addView(picker)
+        if (item.hits != null) {
+            row.addView(Ui.text(c, item.hits, Ui.TYPE_LABEL, Ui.MUTED).apply {
+                gravity = Gravity.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+        }
         return row
     }
 
