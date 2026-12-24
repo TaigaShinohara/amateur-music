@@ -171,6 +171,46 @@ class ScreenScreenshotTest {
         return null
     }
 
+    /** Library writes run on the io thread and come back as a re-render. */
+    private fun waitForLabel(root: View, label: String) {
+        val deadline = System.currentTimeMillis() + 10_000
+        while (System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (findLabeled(root, label) != null) return
+            Thread.sleep(50)
+        }
+        throw AssertionError("never showed: $label")
+    }
+
+    @Test
+    fun shelfMenuPicksWhichVersionsToKeep() {
+        val activity = launch(permissionAsked = true)
+        val root = activity.window.decorView
+        // Playing something else puts the two-version sample back in the list.
+        clickClickable(findText(root, "駅前モーニング（サンプル）")!!)
+        activity.onSongLongPress("song-sample-ame")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("次に再生", "あとで再生", "残すバージョンを選ぶ", "共有"), dialogItems())
+        fun dialog() = org.robolectric.shadows.ShadowDialog.getLatestDialog() as android.app.AlertDialog
+        shadowOf(dialog()).clickOnItem(2)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("v2 ・ 0:14", "v1 ・ 0:12"), dialogItems())
+        shadowOf(dialog()).clickOnItem(1)
+        dialog().getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+
+        val library = com.taigashinohara.amateurmusic.data.Library(
+            com.taigashinohara.amateurmusic.data.LibraryStore.shared(activity),
+        )
+        val deadline = System.currentTimeMillis() + 10_000
+        fun kept() = library.snapshot().song("song-sample-ame")!!.versions.filter { it.starred }.map { it.label }
+        do {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (kept().isNotEmpty()) break
+            Thread.sleep(50)
+        } while (System.currentTimeMillis() < deadline)
+        assertEquals(listOf("v1"), kept())
+    }
+
     private fun openSheet(activity: MainActivity) {
         activity.window.decorView.findViewWithTag<View>("resumecard").performClick()
         shadowOf(Looper.getMainLooper()).idle()
@@ -324,6 +364,10 @@ class ScreenScreenshotTest {
         )
         org.robolectric.shadows.ShadowDialog.getLatestDialog().dismiss()
 
+        // The star belongs to the version being heard, not to the song.
+        findLabeled(root, "v1を残す曲にする")!!.performClick()
+        waitForLabel(root, "v1を残す曲から外す")
+
         // PB-02 regression: switching versions before anything has played
         // must still select the tapped version.
         root.findViewWithTag<View>("lane-ver-sample-ame-2").performClick()
@@ -331,6 +375,10 @@ class ScreenScreenshotTest {
         texts = allTexts(root)
         assertTrue("v2 selected at the same place", texts.any { it == "0:05 / 0:14" })
         assertTrue("v1 is now the one to switch to", root.findViewWithTag<View>("lane-ver-sample-ame-1") != null)
+
+        assertTrue("v2 has its own star", findLabeled(root, "v2を残す曲にする") != null)
+        assertTrue("v1 keeps its mark", findLabeled(root, "v1に切り替える、残す曲") != null)
+        shot(activity, "sheet_version_star")
 
         findText(root, "つぎ")!!.performClick()
         shadowOf(Looper.getMainLooper()).idle()
@@ -429,7 +477,7 @@ class ScreenScreenshotTest {
             override fun onNextTrack() {}
             override fun onPreviousTrack() {}
             override fun onSelectVersion(versionId: String) {}
-            override fun onToggleStar(songId: String) {}
+            override fun onToggleStar(versionId: String) {}
             override fun onSeekTo(positionMs: Long) {}
             override fun onSleepTimerTap() {}
             override fun onPermissionAllow() {}

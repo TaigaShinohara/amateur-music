@@ -7,7 +7,6 @@ data class Song(
     /** Normalized name key used by the bundler; derived from the first file. */
     val baseKey: String,
     val createdAtMs: Long,
-    val starred: Boolean = false,
     val heard: Boolean = false,
     val lyrics: String = "",
     val prompt: String = "",
@@ -27,6 +26,8 @@ data class SongVersion(
      *  bundler refuses to merge files whose artist differs from the
      *  song's existing versions. */
     val artist: String = "",
+    /** 残すと決めた印. Several versions of one song may carry it. */
+    val starred: Boolean = false,
 )
 
 /** A file the importer could not place automatically. Lives in 入れる only. */
@@ -43,6 +44,8 @@ data class PendingItem(
     val service: String = "",
     val model: String = "",
     val artist: String = "",
+    /** The star of a version moved back here, kept for when it is shelved again. */
+    val starred: Boolean = false,
 )
 
 /** Where playback last stopped; the 棚 "続き" card is built from this alone. */
@@ -60,7 +63,14 @@ data class PlayHistoryEntry(
     val playedAtMs: Long,
 )
 
-data class SongWithVersions(val song: Song, val versions: List<SongVersion>)
+data class SongWithVersions(val song: Song, val versions: List<SongVersion>) {
+    /** 残す曲 = a song with at least one starred version. */
+    val starred: Boolean get() = versions.any { it.starred }
+
+    /** The version that stands for the song: the newest starred one, or
+     *  the newest when none is starred. */
+    val preferred: SongVersion? get() = versions.lastOrNull { it.starred } ?: versions.lastOrNull()
+}
 
 data class LibrarySnapshot(
     val songs: List<SongWithVersions>,

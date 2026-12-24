@@ -393,7 +393,7 @@ class MainActivity : ComponentActivity(), ScreenCallbacks {
 
     override fun onSelectVersion(versionId: String) = playback.selectVersion(versionId)
 
-    override fun onToggleStar(songId: String) = actions.toggleStar(songId)
+    override fun onToggleStar(versionId: String) = actions.toggleStar(versionId)
 
     override fun onSeekTo(positionMs: Long) {
         state.playerTouched = true

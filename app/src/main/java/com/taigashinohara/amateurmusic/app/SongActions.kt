@@ -13,7 +13,9 @@ import android.widget.Toast
 import com.taigashinohara.amateurmusic.data.PendingItem
 import com.taigashinohara.amateurmusic.data.Song
 import com.taigashinohara.amateurmusic.data.SongVersion
+import com.taigashinohara.amateurmusic.data.SongWithVersions
 import com.taigashinohara.amateurmusic.playback.SleepTimer
+import com.taigashinohara.amateurmusic.playback.versionToPlay
 import com.taigashinohara.amateurmusic.ui.ShelfSort
 import com.taigashinohara.amateurmusic.ui.Ui
 
@@ -38,15 +40,20 @@ class SongActions(
         val snap = state.snapshot ?: return
         val swv = snap.song(songId) ?: return
         val song = swv.song
-        val starLabel = if (song.starred) "残す曲から外す" else "残す曲にする"
+        val only = swv.versions.singleOrNull()
+        val starLabel = when {
+            only == null -> "残すバージョンを選ぶ"
+            only.starred -> "残す曲から外す"
+            else -> "残す曲にする"
+        }
         AlertDialog.Builder(activity)
             .setTitle(song.title)
             .setItems(arrayOf("次に再生", "あとで再生", starLabel, "共有")) { _, which ->
                 when (which) {
                     0 -> queue.insertIntoQueue(songId, next = true)
                     1 -> queue.insertIntoQueue(songId, next = false)
-                    2 -> toggleStar(songId)
-                    3 -> shareSong(song, swv.versions.lastOrNull())
+                    2 -> if (only != null) toggleStar(only.id) else pickStarredVersions(swv)
+                    3 -> shareSong(song, snap.versionToPlay(songId))
                 }
             }
             .setNegativeButton("閉じる", null)
@@ -182,13 +189,33 @@ class SongActions(
             .show().apply { styleDialogButtons() }
     }
 
-    fun toggleStar(songId: String) {
-        val snap = state.snapshot ?: return
-        val starred = snap.song(songId)?.song?.starred == true
+    fun toggleStar(versionId: String) {
+        val starred = state.snapshot?.version(versionId)?.starred ?: return
         env.io.execute {
-            env.library.setStarred(songId, !starred)
+            env.library.setStarred(versionId, !starred)
             env.mainHandler.post { env.screen.refresh() }
         }
+    }
+
+    /** From the shelf a song with several versions has no "current" one to
+     *  star, so the menu asks which (newest first, like the sheet). */
+    private fun pickStarredVersions(swv: SongWithVersions) {
+        val versions = swv.versions.asReversed()
+        val checked = BooleanArray(versions.size) { versions[it].starred }
+        AlertDialog.Builder(activity)
+            .setTitle("残すバージョン")
+            .setMultiChoiceItems(
+                versions.map { "${it.label} ・ ${Ui.formatDuration(it.durationMs)}" }.toTypedArray(), checked,
+            ) { _, which, on -> checked[which] = on }
+            .setPositiveButton("保存") { _, _ ->
+                val keep = versions.filterIndexed { i, _ -> checked[i] }.mapTo(HashSet()) { it.id }
+                env.io.execute {
+                    env.library.setStarredVersions(swv.song.id, keep)
+                    env.mainHandler.post { if (!env.destroyed) env.screen.refresh() }
+                }
+            }
+            .setNegativeButton("やめる", null)
+            .show().apply { styleDialogButtons() }
     }
 
     fun showSleepTimerDialog() {

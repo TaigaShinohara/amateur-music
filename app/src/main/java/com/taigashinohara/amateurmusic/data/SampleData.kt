@@ -81,13 +81,12 @@ object SampleData {
                 title = "駅前モーニング（サンプル）",
                 baseKey = "駅前モーニング（サンプル）",
                 createdAtMs = now - 2 * day,
-                starred = true,
                 lyrics = "改札を抜けたら朝の光",
                 prompt = "j-pop, 朝, 爽やか, ピアノ",
                 service = "Suno",
                 model = "v4（サンプル表記）",
             ),
-            SongVersion("ver-sample-eki-1", "song-sample-eki", "v1", station.toURI().toString(), station.name, 10_000, "wav"),
+            SongVersion("ver-sample-eki-1", "song-sample-eki", "v1", station.toURI().toString(), station.name, 10_000, "wav", starred = true),
         )
         library.setSongText(
             "song-sample-eki",

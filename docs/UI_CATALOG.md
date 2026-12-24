@@ -51,7 +51,7 @@ ART_DIRECTION.md の役割表が正本。画面側に色の値を書かず、`Ui
 | 検索欄 | `ShelfList` の `SearchHolder`（tag=searchfield） | 棚（検索中） | 題字の横の虫眼鏡で開閉。更新で作り直さないのでフォーカスとカーソルが残る |
 | タブバー | `AppChrome.buildTabBar` | 全画面 | 64dp。選択＝本文色＋太字。未確定があると「入れる」に点 |
 | ミニプレイヤー | `AppChrome.updateMiniPlayer` | 棚・入れる | 60dp。曲名の下に細い波形。続きカードか再生シートが出ている間は隠れる |
-| 版のレーン | `SheetList.selectedLane`／`otherLane` | 再生シート | 選択中は面＋波形シーク。ほかは薄く、押すと同じ位置で切り替え。3版以上は1行に縮め、5版以上は「ほか nバージョン」に畳む |
+| 版のレーン | `SheetList.selectedLane`／`otherLane` | 再生シート | 選択中は面＋波形シーク＋その版の★（48dp）。ほかは薄く、押すと同じ位置で切り替え、★は印だけ。3版以上は1行に縮め、5版以上は「ほか nバージョン」に畳む（選択中と★の版を優先して残す） |
 | 運送行 | `SheetList.transport` | 再生シート | シャッフル・前・再生・次・リピート。オンのモードは下に点 |
 | 補助操作の行 | `SheetList.utility` | 再生シート | −10秒・速度・タイマー・+10秒。初期値から変わっているものだけ濃くする |
 | セグメント | `SheetList.segments` | 再生シート | 歌詞／つぎ／作った時 |
@@ -59,7 +59,7 @@ ART_DIRECTION.md の役割表が正本。画面側に色の値を書かず、`Ui
 | キュー行・履歴行 | `QueueHolder`・`HistoryHolder` | 再生シート「つぎ」 | 並び替え・外すは44×48dp。シャッフル中は並び替えを出さない |
 | 折りたたみ行 | `SheetList.foldRow` | 再生シート | 「再生済み n曲」「ほか nバージョン」 |
 | 行き先の選択 | `InboxList.choice` | 入れる | 新しい曲／候補の曲（何版になるか）／ほかの曲を選ぶ。選択は一覧側が覚える |
-| 「…」のメニュー | `SongActions.showSongMenu`・`showSheetMenu`・`showPendingMenu` | 棚・再生シート・入れる | たまに使う操作の置き場。消す操作は必ず確認を挟む |
+| 「…」のメニュー | `SongActions.showSongMenu`・`showSheetMenu`・`showPendingMenu` | 棚・再生シート・入れる | たまに使う操作の置き場。消す操作は必ず確認を挟む。版が2つ以上ある曲の★は「残すバージョンを選ぶ」で複数選択 |
 | ダイアログ | 標準の AlertDialog＋`styleDialogButtons`＋`AppDialogTheme` | 全画面 | 角丸20・影なし。確定＝本文色の太字、取り消し＝補助色 |
 | 設定 | `ImportController.onPermissionSettings` | 棚の右上 | 状態1行＋全幅の行 |
 | ウィジェット | `PlayerWidgetProvider`＋XML | ホーム画面 | 曲タイル、曲名、再生／一時停止・次。未再生のときはボタンでもアプリを開く。最初の幅は4マス。選ぶ画面の見本は同じXMLで、未再生の見た目を出す |

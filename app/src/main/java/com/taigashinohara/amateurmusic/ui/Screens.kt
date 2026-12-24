@@ -34,7 +34,7 @@ interface ScreenCallbacks {
     fun onNextTrack()
     fun onPreviousTrack()
     fun onSelectVersion(versionId: String)
-    fun onToggleStar(songId: String)
+    fun onToggleStar(versionId: String)
     fun onSeekTo(positionMs: Long)
     fun onSleepTimerTap()
     fun onPermissionAllow()

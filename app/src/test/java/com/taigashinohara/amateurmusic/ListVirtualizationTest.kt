@@ -67,9 +67,9 @@ class ListVirtualizationTest {
                 Song(
                     id = "song-$i", title = "曲 $i", baseKey = "k$i",
                     createdAtMs = 1_700_000_000_000L + i * 1_000L,
-                    starred = i in starred, lyrics = "歌詞 $i",
+                    lyrics = "歌詞 $i",
                 ),
-                listOf(SongVersion("ver-$i", "song-$i", "v1", "file:///$i.wav", "$i.wav", 60_000)),
+                listOf(SongVersion("ver-$i", "song-$i", "v1", "file:///$i.wav", "$i.wav", 60_000, starred = i in starred)),
             )
         }
         return LibrarySnapshot(songs, emptyList(), null)

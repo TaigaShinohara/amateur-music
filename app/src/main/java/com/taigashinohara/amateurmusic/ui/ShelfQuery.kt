@@ -39,7 +39,7 @@ object ShelfQuery {
     ): List<SongWithVersions> {
         val filtered = when (filter) {
             ShelfFilter.RECENT -> snap.songs
-            ShelfFilter.STARRED -> snap.songs.filter { it.song.starred }
+            ShelfFilter.STARRED -> snap.songs.filter { it.starred }
             ShelfFilter.UNHEARD -> snap.songs.filter { !it.song.heard }
         }
         val q = query.trim()

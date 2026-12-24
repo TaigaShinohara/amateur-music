@@ -23,11 +23,11 @@ import org.robolectric.annotation.Config
 class LibraryTreeTest {
 
     private fun song(id: String, title: String, createdAtMs: Long, starred: Boolean): SongWithVersions {
-        val s = Song(id, title, title, createdAtMs, starred = starred)
+        val s = Song(id, title, title, createdAtMs)
         return SongWithVersions(
             s,
             listOf(
-                SongVersion("v1-$id", id, "v1", "uri://$id/1", "$id.mp3", 60_000),
+                SongVersion("v1-$id", id, "v1", "uri://$id/1", "$id.mp3", 60_000, starred = starred),
                 SongVersion("v2-$id", id, "v2", "uri://$id/2", "$id.mp3", 61_000),
             ),
         )
@@ -54,17 +54,17 @@ class LibraryTreeTest {
     }
 
     @Test
-    fun categoryChildrenArePlayableLeavesWithLatestVersionIds() {
+    fun categoryChildrenPlayTheStarredVersionOrTheLatest() {
         val all = LibraryTree.children(LibraryTree.ALL_ID, snap)!!
-        assertEquals(listOf("v2-s1", "v2-s2", "v2-s3"), all.map { it.mediaId })
+        assertEquals(listOf("v1-s1", "v2-s2", "v1-s3"), all.map { it.mediaId })
         assertTrue(all.all { it.mediaMetadata.isPlayable == true })
 
         val starred = LibraryTree.children(LibraryTree.STARRED_ID, snap)!!
-        assertEquals(listOf("v2-s1", "v2-s3"), starred.map { it.mediaId })
+        assertEquals(listOf("v1-s1", "v1-s3"), starred.map { it.mediaId })
 
         // Recent: newest first.
         val recent = LibraryTree.children(LibraryTree.RECENT_ID, snap)!!
-        assertEquals(listOf("v2-s2", "v2-s3", "v2-s1"), recent.map { it.mediaId })
+        assertEquals(listOf("v2-s2", "v1-s3", "v1-s1"), recent.map { it.mediaId })
     }
 
     @Test

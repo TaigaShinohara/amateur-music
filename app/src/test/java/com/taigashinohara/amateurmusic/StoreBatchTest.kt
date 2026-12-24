@@ -24,7 +24,7 @@ class StoreBatchTest {
 
     private fun song(id: String) = SongEntity(
         id = id, title = "曲$id", baseKey = "曲$id", createdAtMs = 1_000,
-        starred = false, heard = false, lyrics = "歌詞", prompt = "",
+        heard = false, lyrics = "歌詞", prompt = "",
         service = "", model = "",
     )
 
