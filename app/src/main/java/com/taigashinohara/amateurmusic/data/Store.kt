@@ -28,7 +28,6 @@ data class SongEntity(
     val title: String,
     val baseKey: String,
     val createdAtMs: Long,
-    val starred: Boolean,
     val heard: Boolean,
     val lyrics: String,
     val prompt: String,
@@ -45,6 +44,7 @@ data class VersionEntity(
     val durationMs: Long,
     val format: String,
     val artist: String = "",
+    val starred: Boolean = false,
 )
 
 data class PendingEntity(
@@ -60,6 +60,7 @@ data class PendingEntity(
     val service: String = "",
     val model: String = "",
     val artist: String = "",
+    val starred: Boolean = false,
 )
 
 data class ResumeEntity(
@@ -467,11 +468,14 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
         if (includeState) {
             root.put("format", "amateur-library").put("formatVersion", 2)
         }
+        // The song-level flag is derived; it is written so that an app from
+        // before version stars can still read this file.
+        val starredSongs = versions.filter { it.starred }.mapTo(HashSet()) { it.songId }
         root.put("songs", JSONArray().apply {
             songs.forEach {
                 put(JSONObject()
                     .put("id", it.id).put("title", it.title).put("baseKey", it.baseKey)
-                    .put("createdAtMs", it.createdAtMs).put("starred", it.starred)
+                    .put("createdAtMs", it.createdAtMs).put("starred", it.id in starredSongs)
                     .put("heard", it.heard).put("lyrics", it.lyrics).put("prompt", it.prompt)
                     .put("service", it.service).put("model", it.model))
             }
@@ -482,7 +486,7 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
                     .put("id", it.id).put("songId", it.songId).put("label", it.label)
                     .put("uri", it.uri).put("fileName", it.fileName)
                     .put("durationMs", it.durationMs).put("format", it.format)
-                    .put("artist", it.artist))
+                    .put("artist", it.artist).put("starred", it.starred))
             }
         })
         root.put("pending", JSONArray().apply {
@@ -493,7 +497,7 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
                     .put("suggestedSongId", it.suggestedSongId ?: JSONObject.NULL)
                     .put("lyrics", it.lyrics).put("prompt", it.prompt)
                     .put("title", it.title).put("service", it.service).put("model", it.model)
-                    .put("artist", it.artist))
+                    .put("artist", it.artist).put("starred", it.starred))
             }
         })
         root.put("ignored", JSONArray().apply {
@@ -505,12 +509,14 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
 
     private fun parse(root: JSONObject): Parsed {
         val out = Parsed()
+        val starredSongs = mutableSetOf<String>()
         val sa = root.optJSONArray("songs") ?: JSONArray()
         for (i in 0 until sa.length()) {
             val o = sa.getJSONObject(i)
+            if (o.optBoolean("starred")) starredSongs += o.getString("id")
             out.songs += SongEntity(
                 o.getString("id"), o.getString("title"), o.getString("baseKey"),
-                o.getLong("createdAtMs"), o.getBoolean("starred"), o.getBoolean("heard"),
+                o.getLong("createdAtMs"), o.getBoolean("heard"),
                 o.optString("lyrics"), o.optString("prompt"),
                 o.optString("service"), o.optString("model"),
             )
@@ -518,11 +524,20 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
         val va = root.optJSONArray("versions") ?: JSONArray()
         for (i in 0 until va.length()) {
             val o = va.getJSONObject(i)
+            if (o.has("starred")) starredSongs -= o.getString("songId")
             out.versions += VersionEntity(
                 o.getString("id"), o.getString("songId"), o.getString("label"),
                 o.getString("uri"), o.getString("fileName"),
                 o.getLong("durationMs"), o.optString("format"), o.optString("artist"),
+                o.optBoolean("starred"),
             )
+        }
+        // What is left was starred before stars belonged to versions: the
+        // star goes to the newest version, the one that song used to play.
+        for (songId in starredSongs) {
+            val newest = out.versions.filter { it.songId == songId }
+                .maxByOrNull { Library.labelNumber(it.label) ?: 0 } ?: continue
+            out.versions[out.versions.indexOf(newest)] = newest.copy(starred = true)
         }
         val pa = root.optJSONArray("pending") ?: JSONArray()
         for (i in 0 until pa.length()) {
@@ -533,7 +548,7 @@ class JsonLibraryDao(private val file: File?) : LibraryDao {
                 if (o.isNull("suggestedSongId")) null else o.optString("suggestedSongId"),
                 o.optString("lyrics"), o.optString("prompt"),
                 o.optString("title"), o.optString("service"), o.optString("model"),
-                o.optString("artist"),
+                o.optString("artist"), o.optBoolean("starred"),
             )
         }
         root.optJSONObject("resume")?.let {
@@ -597,10 +612,10 @@ object LibraryStore {
     }
 }
 
-fun SongEntity.toModel() = Song(id, title, baseKey, createdAtMs, starred, heard, lyrics, prompt, service, model)
-fun Song.toEntity() = SongEntity(id, title, baseKey, createdAtMs, starred, heard, lyrics, prompt, service, model)
-fun VersionEntity.toModel() = SongVersion(id, songId, label, uri, fileName, durationMs, format, artist)
-fun SongVersion.toEntity() = VersionEntity(id, songId, label, uri, fileName, durationMs, format, artist)
-fun PendingEntity.toModel() = PendingItem(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt, title, service, model, artist)
-fun PendingItem.toEntity() = PendingEntity(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt, title, service, model, artist)
+fun SongEntity.toModel() = Song(id, title, baseKey, createdAtMs, heard, lyrics, prompt, service, model)
+fun Song.toEntity() = SongEntity(id, title, baseKey, createdAtMs, heard, lyrics, prompt, service, model)
+fun VersionEntity.toModel() = SongVersion(id, songId, label, uri, fileName, durationMs, format, artist, starred)
+fun SongVersion.toEntity() = VersionEntity(id, songId, label, uri, fileName, durationMs, format, artist, starred)
+fun PendingEntity.toModel() = PendingItem(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt, title, service, model, artist, starred)
+fun PendingItem.toEntity() = PendingEntity(id, uri, fileName, durationMs, dateMs, suggestedSongId, lyrics, prompt, title, service, model, artist, starred)
 fun HistoryEntity.toModel() = PlayHistoryEntry(songId, versionId, playedAtMs)

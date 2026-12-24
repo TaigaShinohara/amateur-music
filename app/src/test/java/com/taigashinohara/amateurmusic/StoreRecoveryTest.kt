@@ -29,7 +29,7 @@ class StoreRecoveryTest {
 
     private fun song(id: String) = SongEntity(
         id = id, title = "曲$id", baseKey = "曲$id", createdAtMs = 1_000,
-        starred = true, heard = false, lyrics = "歌詞$id", prompt = "p",
+        heard = false, lyrics = "歌詞$id", prompt = "p",
         service = "Suno", model = "v4",
     )
 

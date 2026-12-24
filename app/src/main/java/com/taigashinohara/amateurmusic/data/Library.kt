@@ -219,6 +219,7 @@ class Library(private val dao: LibraryDao) {
                 durationMs = item.durationMs,
                 format = item.fileName.substringAfterLast('.', ""),
                 artist = item.artist,
+                starred = item.starred,
             ).toEntity()
         )
         dao.deletePending(pendingId)
@@ -256,6 +257,7 @@ class Library(private val dao: LibraryDao) {
                 service = owner.song.service,
                 model = owner.song.model,
                 artist = version.artist,
+                starred = version.starred,
             ).toEntity()
         )
         return true
@@ -317,9 +319,14 @@ class Library(private val dao: LibraryDao) {
         )
     }
 
-    fun setStarred(songId: String, starred: Boolean) {
-        val e = dao.songs().firstOrNull { it.id == songId } ?: return
-        dao.updateSong(e.copy(starred = starred))
+    fun setStarred(versionId: String, starred: Boolean) {
+        val e = dao.versions().firstOrNull { it.id == versionId } ?: return
+        if (e.starred != starred) dao.upsertVersion(e.copy(starred = starred))
+    }
+
+    /** Stars exactly [versionIds] among the versions of [songId]. */
+    fun setStarredVersions(songId: String, versionIds: Set<String>) = dao.batched {
+        dao.versions().filter { it.songId == songId }.forEach { setStarred(it.id, it.id in versionIds) }
     }
 
     fun setHeard(songId: String) {

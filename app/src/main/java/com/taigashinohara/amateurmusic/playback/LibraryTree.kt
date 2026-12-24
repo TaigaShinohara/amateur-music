@@ -16,7 +16,7 @@ import com.taigashinohara.amateurmusic.data.SongWithVersions
  *   ├─ すべての曲   (every song, newest first)
  *   ├─ 残す曲        (starred)
  *   └─ 最近作った   (the 20 newest)
- * Leaves are playable items whose mediaId is the song's latest version
+ * Leaves are playable items whose mediaId is the song's preferred version
  * id — the same id the in-app queue uses, so a queue started from the
  * car and one started on the phone speak the same language.
  *
@@ -44,7 +44,7 @@ object LibraryTree {
     fun children(parentId: String, snap: LibrarySnapshot): List<MediaItem>? = when (parentId) {
         ROOT_ID -> categoryItems()
         ALL_ID -> snap.songs.mapNotNull { songItem(it) }
-        STARRED_ID -> snap.songs.filter { it.song.starred }.mapNotNull { songItem(it) }
+        STARRED_ID -> snap.songs.filter { it.starred }.mapNotNull { songItem(it) }
         RECENT_ID -> snap.songs
             .sortedByDescending { it.song.createdAtMs }
             .take(RECENT_LIMIT)
@@ -62,10 +62,10 @@ object LibraryTree {
         return songItem(swv, version.uri, version.id)
     }
 
-    /** A song's playable leaf: its latest version, like the in-app
+    /** A song's playable leaf: its preferred version, like the in-app
      *  chosen-version rule for a plain play. */
     fun songItem(swv: SongWithVersions): MediaItem? {
-        val v = swv.versions.lastOrNull() ?: return null
+        val v = swv.preferred ?: return null
         return songItem(swv, v.uri, v.id)
     }
 

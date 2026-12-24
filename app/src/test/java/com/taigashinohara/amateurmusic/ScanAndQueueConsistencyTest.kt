@@ -136,7 +136,7 @@ class ScanAndQueueConsistencyTest {
     fun aMissingFileIsRelinkedToTheSameNamedScannedFileKeepingItsSongData() {
         val lib = libraryWith("old://1" to "Alpha.mp3")
         val song = lib.snapshot().songs.single().song
-        lib.setStarred(song.id, true)
+        lib.setStarred(lib.snapshot().songs.single().versions.single().id, true)
         lib.setSongText(song.id, "歌詞", "prompt", "Suno", "v4")
 
         // New device: same file, new MediaStore id.
@@ -150,7 +150,7 @@ class ScanAndQueueConsistencyTest {
         val snap = lib.snapshot()
         assertEquals(1, snap.songs.size)
         assertEquals("new://9", snap.songs.single().versions.single().uri)
-        assertTrue(snap.songs.single().song.starred)
+        assertTrue(snap.songs.single().starred)
         assertEquals("歌詞", snap.songs.single().song.lyrics)
         assertTrue(snap.pending.isEmpty())
     }

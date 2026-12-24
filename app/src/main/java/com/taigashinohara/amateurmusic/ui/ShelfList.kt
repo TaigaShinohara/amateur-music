@@ -169,7 +169,7 @@ object ShelfItems {
         val snippet = if (query.isNotBlank()) ShelfQuery.matchSnippet(swv.song, query) else null
         return ShelfItem.Song(
             songId = swv.song.id,
-            starred = swv.song.starred,
+            starred = swv.starred,
             title = swv.song.title,
             sub = sub,
             snippet = snippet?.takeIf { it.isNotBlank() },

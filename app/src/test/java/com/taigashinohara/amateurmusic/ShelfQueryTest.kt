@@ -34,10 +34,10 @@ class ShelfQueryTest {
     ): SongWithVersions {
         val s = Song(
             id, title, title, createdAtMs,
-            starred = starred, heard = heard, lyrics = lyrics, prompt = prompt,
+            heard = heard, lyrics = lyrics, prompt = prompt,
             service = service, model = model,
         )
-        return SongWithVersions(s, listOf(SongVersion("v-$id", id, "v1", "uri://$id", "$id.mp3", durationMs)))
+        return SongWithVersions(s, listOf(SongVersion("v-$id", id, "v1", "uri://$id", "$id.mp3", durationMs, starred = starred)))
     }
 
     private val snap = LibrarySnapshot(

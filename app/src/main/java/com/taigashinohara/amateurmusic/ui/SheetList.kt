@@ -123,8 +123,8 @@ sealed interface SheetItem {
 }
 
 object SheetItems {
-    /** With more versions than this, only the newest ones (and the selected
-     *  one) are shown until 「ほか」 is tapped: the transport must stay on
+    /** With more versions than this, only the selected one, the starred ones
+     *  and then the newest ones (this many in all) are shown until 「ほか」 is tapped: the transport must stay on
      *  the first screen. */
     const val LANES_SHOWN = 3
 
@@ -138,9 +138,11 @@ object SheetItems {
         val shown = if (lanesExpanded || newestFirst.size <= LANES_SHOWN + 1) {
             newestFirst
         } else {
-            val keep = newestFirst.take(LANES_SHOWN)
-            if (keep.any { it.id == state.current.id }) keep
-            else keep.dropLast(1) + state.current
+            val keep = newestFirst
+                .sortedByDescending { if (it.id == state.current.id) 2 else if (it.starred) 1 else 0 }
+                .take(LANES_SHOWN)
+                .mapTo(HashSet()) { it.id }
+            newestFirst.filter { it.id in keep }
         }
         items += SheetItem.Top(
             SheetItem.TopData(
@@ -577,7 +579,7 @@ class SheetList(
     }
 
     /** Jacket (only when the file has one), title, when and with what it was
-     *  made, the star and the 「…」. */
+     *  made, and the 「…」. */
     private fun header(d: SheetItem.TopData): View {
         val song = d.song
         val header = Ui.row(c).apply { clipChildren = false }
@@ -602,18 +604,6 @@ class SheetList(
             Ui.TYPE_LABEL, Ui.MUTED,
         ))
         header.addView(texts)
-        header.addView(Ui.iconButton(
-            c, if (song.starred) R.drawable.ic_star_filled else R.drawable.ic_star,
-            if (song.starred) "残す曲から外す" else "残す曲にする",
-        ) {}.apply {
-            tag = "star"
-            // The star is a decision ("keep this song"): it lands with the
-            // confirm haptic, the sheet's one strong tactile beat.
-            setOnClickListener { v ->
-                Motion.haptic(v, Motion.Haptic.CONFIRM)
-                cb.onToggleStar(song.id)
-            }
-        })
         header.addView(Ui.iconButton(c, R.drawable.ic_more, "その他の操作") {
             cb.onSheetMenu(song, d.current)
         }.apply {
@@ -623,8 +613,8 @@ class SheetList(
         return header
     }
 
-    /** The version being played: its waveform is the seek bar. Red only
-     *  while it is really sounding. */
+    /** The version being played: its waveform is the seek bar, and the star
+     *  is for this version. Red only while it is really sounding. */
     private fun selectedLane(d: SheetItem.TopData, lane: SheetItem.Lane, positionMs: Long): View {
         val v = lane.version
         requestWave(lane)
@@ -634,9 +624,22 @@ class SheetList(
         }
         return Ui.column(c).apply {
             background = Ui.card(c, Ui.RADIUS_CARD, Ui.SURFACE)
-            setPadding(Ui.dp(c, 16), Ui.dp(c, 12), Ui.dp(c, 16), Ui.dp(c, 12))
+            setPadding(Ui.dp(c, 16), 0, Ui.dp(c, 16), Ui.dp(c, 12))
             addView(Ui.row(c).apply {
                 addView(Ui.text(c, v.label, Ui.TYPE_CAPTION, Ui.TEXT, bold = true))
+                addView(Ui.iconButton(
+                    c, if (v.starred) R.drawable.ic_star_filled else R.drawable.ic_star,
+                    if (v.starred) "${v.label}を残す曲から外す" else "${v.label}を残す曲にする",
+                    iconDp = 20,
+                ) {}.apply {
+                    tag = "star"
+                    // The star is a decision ("keep this version"): it lands
+                    // with the confirm haptic, the sheet's one strong beat.
+                    setOnClickListener { view ->
+                        Motion.haptic(view, Motion.Haptic.CONFIRM)
+                        cb.onToggleStar(v.id)
+                    }
+                })
                 addView(spacer())
                 addView(time)
             })
@@ -671,12 +674,21 @@ class SheetList(
             this.wave = lane.wave
             alpha = 0.55f
         }
+        // Only a mark: the star is given to the version being heard.
+        val star = ImageView(c).apply {
+            setImageDrawable(Ui.icon(c, R.drawable.ic_star_filled))
+            visibility = if (v.starred) View.VISIBLE else View.INVISIBLE
+            layoutParams = LinearLayout.LayoutParams(Ui.dp(c, 16), Ui.dp(c, 16)).apply {
+                marginStart = Ui.dp(c, if (compact) 0 else 6)
+                marginEnd = Ui.dp(c, 8)
+            }
+        }
         val box = if (compact) Ui.row(c) else Ui.column(c)
         box.apply {
             minimumHeight = Ui.dp(c, 48)
             setPadding(Ui.dp(c, 16), if (compact) 0 else Ui.dp(c, 12), Ui.dp(c, 16), if (compact) 0 else Ui.dp(c, 12))
             tag = "lane-${v.id}"
-            contentDescription = "${v.label}に切り替える"
+            contentDescription = "${v.label}に切り替える" + if (v.starred) "、残す曲" else ""
             Motion.pressable(this, Ui.RADIUS_CARD)
             setOnClickListener { view ->
                 Motion.haptic(view, Motion.Haptic.TICK)
@@ -686,12 +698,14 @@ class SheetList(
         if (compact) {
             label.minWidth = Ui.dp(c, 36)
             box.addView(label)
+            box.addView(star)
             box.addView(wave, LinearLayout.LayoutParams(0, Ui.dp(c, 28), 1f))
             right.setPadding(Ui.dp(c, 12), 0, 0, 0)
             box.addView(right)
         } else {
             box.addView(Ui.row(c).apply {
                 addView(label)
+                addView(star)
                 addView(spacer())
                 addView(right)
             })
